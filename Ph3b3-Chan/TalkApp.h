@@ -254,16 +254,28 @@ public:
                 // overflow landmine) — so exactly once, never per chunk.
                 if (!_hCapTaken && elapsed > 1000) { _hCapTaken = true; _hMark(_hCap); }
 
-                // Energy-based endpointing was scrapped (2026-07-19): a fan/HEPA
-                // basement keeps the level above any silence floor — even high-passed —
-                // so the VAD never fired and captures rode to the cap anyway. Fixed cap
-                // instead: predictable, no premature mid-word cuts. End early with a tap.
-                // (The 9s convIdle cut was a separate, already-removed bug — do NOT test
-                // conversation-idle here; the user is actively talking during a recording.)
+                // Device-side energy endpointing was scrapped (2026-07-19): a fan/HEPA
+                // basement keeps the level above any silence floor. The endpoint now comes
+                // from Nyx's neural Silero VAD over VadStream (Phase 3b) — it judges SPEECH
+                // vs noise, which the room's hum can't fool. The cap is only a BACKSTOP.
                 bool full = (elapsed >= REC_CAP_MS || _pttSamples >= PTT_MAX);
 
-                // Deliberate mid-turn tap → exit the conversation (entry bounce rejected
-                // by REC_MIN_MS).
+                // ── Phase 3b: the Silero endpoint ends the capture ──────────────────────
+                // endpointFrameMs() is the frame-time (ms into THIS capture) where the
+                // speaker stopped. Trim to endpoint-time + pad, NOT to receipt time — receipt
+                // lags by the WSS round trip and trimming there feels sluggish. MIN_CAPTURE_MS
+                // floors it so a hesitant start / breath blip can't truncate the turn.
+                uint32_t epFrame = vadStream.endpointFrameMs();
+                if (epFrame != 0 && elapsed >= MIN_CAPTURE_MS) {
+                    int keep = (int)(((uint64_t)(epFrame + ENDPOINT_PAD_MS)) * PTT_RATE / 1000);
+                    if (keep < _pttSamples) _pttSamples = max(keep, PTT_RATE / 4);  // trim tail; never below the dispatch floor
+                    _dbgVad("vadend", elapsed, epFrame, _pttSamples);
+                    _stopRecordingAndDispatch();
+                    break;
+                }
+
+                // Deliberate mid-turn tap → exit the conversation (entry bounce rejected by
+                // REC_MIN_MS). Also the manual override / escape hatch in degraded mode.
                 int16_t _tx, _ty;
                 if (M5StackChan.Display().getTouch(&_tx, &_ty) && _inConversation && elapsed >= REC_MIN_MS) {
                     vadStream.disarm();
@@ -274,6 +286,12 @@ public:
                     break;
                 }
                 if (full) {
+                    // Cap-exit is now an ANOMALY — the endpoint should normally fire first.
+                    // Log it distinctly (req #5); if VAD was degraded (no WSS or no event this
+                    // capture), flag it so the miss shows on screen (req #6) instead of silently
+                    // reverting to old 12s-style behaviour.
+                    _vadDegraded = !vadStream.streamOk() || epFrame == 0;
+                    _dbgVad(_vadDegraded ? "cap-degraded" : "cap-anomaly", elapsed, epFrame, _pttSamples);
                     _stopRecordingAndDispatch();
                     break;
                 }
@@ -352,11 +370,16 @@ private:
     // captures rode to the cap anyway. A recording ends only at REC_CAP_MS or an
     // early tap. The always-listening ONSET (wake) still uses a high-passed ambient
     // floor, so HP_ALPHA / VAD_FLOOR_MIN / VAD_CALIBRATE_MS remain for that path.
-    // Cap history: 6s clipped real utterances, so it went to 12s while the endpoint
-    // was unavailable; 12s made every turn wait out the full window (measured: four
-    // consecutive captures at 11.65-11.94s). 8s is the operator's middle — long
-    // enough for a normal sentence, short enough not to feel like a hang.
-    static constexpr uint32_t REC_CAP_MS       = 8000;   // hard 8s capture cap; tap to end sooner
+    // Phase 3b: the server Silero endpoint (VadStream) is the PRIMARY exit; the cap is a
+    // backstop. A cap-exit is now an anomaly (VAD didn't fire) and is logged distinctly.
+    // Cap history: 6s clipped real utterances, so it went to 12s while the endpoint was
+    // unavailable; 12s made every turn wait out the full window (measured: four
+    // consecutive captures at 11.65-11.94s). 8s is the operator's call and is kept here
+    // even as a backstop — it is only ever reached when the endpoint fails, so the
+    // longer window costs nothing on a healthy turn and clips less on a broken one.
+    static constexpr uint32_t REC_CAP_MS       = 8000;   // BACKSTOP cap; endpoint normally ends the turn first
+    static constexpr uint32_t MIN_CAPTURE_MS   = 800;    // ignore any endpoint before this — a hesitant start/breath must not truncate the turn
+    static constexpr uint32_t ENDPOINT_PAD_MS  = 250;    // keep this much audio PAST the endpoint frame-time so trailing consonants aren't clipped
     static constexpr uint32_t REC_MIN_MS       = 1000;   // ignore a screen tap in the first 1s (entry-bounce reject)
     static constexpr uint32_t VAD_CALIBRATE_MS = 200;    // AWAITING ambient-floor window (onset/wake only)
     static constexpr float    VAD_FLOOR_MIN    = 0.0010f;// min high-passed ambient floor for onset detection
@@ -384,6 +407,7 @@ private:
     bool     _exitAfterTurn   = false; // set when exit word detected — end after current SPEAK
     String   _expression;              // goodbye reaction Nyx chose this turn (server-driven; exit turn only)
     bool     _visionTurn      = false; // Nyx flagged this utterance for Dio's own camera (native photo loop)
+    bool     _vadDegraded     = false; // last capture rode the cap with VAD unavailable → flash on-screen notice
     // Always-listening state
     float    _awaitFloor    = 0.0f;
     float    _awaitAccum    = 0.0f;
@@ -508,6 +532,8 @@ private:
 
         face.setState(Ph3b3Face::THINKING);
         face.update();
+
+        if (_vadDegraded) _flashVadDegraded();   // req #6: never revert to 12s behaviour silently
 
         // Clear _pttBuf BEFORE dispatch so the CC re-arm path inside _dispatch()
         // can safely call _startRecording() and assign a fresh buffer to _pttBuf.
@@ -810,6 +836,30 @@ private:
         _dbgUdp.beginPacket(gSrvHost.c_str(), DBG_STATE_PORT);
         _dbgUdp.printf("%lu %s", (unsigned long)millis(), s);
         _dbgUdp.endPacket();
+    }
+
+    // [DBG-STATE] Phase 3b endpoint telemetry over the SAME UDP channel → Nyx journal
+    // (grep DIO_STATE). Makes endpoint timing AND cap-exit anomalies visible without a
+    // serial cable (req #5/#6): reason is vadend / cap-anomaly / cap-degraded.
+    void _dbgVad(const char* reason, uint32_t elapsedMs, uint32_t epFrameMs, int samples) {
+        if (WiFi.status() != WL_CONNECTED || gSrvHost.length() == 0) return;
+        if (!_dbgUdpReady) _dbgUdpReady = (_dbgUdp.begin(DBG_STATE_PORT + 1) == 1);
+        if (!_dbgUdpReady) return;
+        _dbgUdp.beginPacket(gSrvHost.c_str(), DBG_STATE_PORT);
+        _dbgUdp.printf("%lu vad %s elapsed=%lu epFrame=%lu kept=%d streamOk=%d",
+                       (unsigned long)millis(), reason, (unsigned long)elapsedMs,
+                       (unsigned long)epFrameMs, samples, (int)vadStream.streamOk());
+        _dbgUdp.endPacket();
+    }
+
+    // Req #6: make degraded endpointing VISIBLE. Brief on-screen notice on a cap-exit that
+    // fell back because VAD was unavailable. Additive use of the face bubble API; runs
+    // OUTSIDE the tight capture loop, so it does NOT alter face.update() render cadence.
+    void _flashVadDegraded() {
+        face.setBubble("voice endpoint offline\ntap to talk");
+        for (int i = 0; i < 10; i++) { face.update(); delay(60); }   // ~600 ms visible
+        face.clearBubbleNow();
+        _vadDegraded = false;
     }
 
     // Dead-air exit: leave always-listening and go dormant (tap to resume).

@@ -32,7 +32,7 @@ public:
     }
 
     // main core — called from _startRecording()
-    void arm() { _ringHead = _ringTail = 0; _endpointMs = 0; _arm = true; }
+    void arm() { _ringHead = _ringTail = 0; _endpointMs = 0; _endpointFrameMs = 0; _connected = false; _arm = true; }
 
     // main core — one FAST push per mic chunk from inside the tight capture loop.
     // Lock-free SPSC ring; drops silently if full (VAD tolerates gaps, capture does not).
@@ -49,7 +49,14 @@ public:
     }
 
     void     disarm()     { _arm = false; }
-    uint32_t endpointMs() { return _endpointMs; }   // 0 = none seen (Phase 3b reads this)
+    uint32_t endpointMs() { return _endpointMs; }   // 0 = none seen (RECEIPT time — break trigger)
+    // Phase 3b: frame-time (ms into THIS capture) where Silero declared speech→silence —
+    // the server's "t". 0 = none. Trim the record buffer to THIS, not endpointMs(), so the
+    // cut matches when the speaker actually stopped rather than when the WSS event arrived.
+    uint32_t endpointFrameMs() { return _endpointFrameMs; }
+    // True once the WSS session handshakes this turn. false → VAD degraded (capture falls
+    // back to the cap); the record loop surfaces a "voice endpoint offline" notice on screen.
+    bool     streamOk()   { return _connected; }
 
 private:
     static const uint32_t RING = 8192;   // 16 × 512-sample frames (power of 2), ~512 ms
@@ -57,6 +64,8 @@ private:
     volatile uint32_t _ringHead = 0, _ringTail = 0;
     volatile bool     _arm = false;
     volatile uint32_t _endpointMs = 0;
+    volatile uint32_t _endpointFrameMs = 0;   // frame-time ms of the endpoint (from server "t")
+    volatile bool     _connected = false;     // WSS handshake succeeded this session
     TaskHandle_t      _task = nullptr;
 
     static void _trampoline(void* p) { ((VadStream*)p)->_run(); }
@@ -87,6 +96,7 @@ private:
             return;
         }
         if (!_handshake(cli)) { Serial.println("[vad] WS handshake failed"); cli.stop(); return; }
+        _connected = true;   // streamOk() → healthy; a cap-exit while this is false = degraded
         _wsSend(cli, 0x1, (const uint8_t*)"{\"cmd\":\"reset\"}", 15);
         Serial.println("[vad] streaming (log-only)");
 
@@ -167,8 +177,13 @@ private:
         for (size_t i = 0; i < len; i++) { int c = _rd(cli); if (c < 0) break; if (n < sizeof(pay) - 1) pay[n++] = (char)c; }
         pay[n] = 0;
         if (op == 0x1 && strstr(pay, "endpoint")) {
-            if (_endpointMs == 0) _endpointMs = millis();
-            Serial.printf("[vad] ENDPOINT event: %s\n", pay);
+            if (_endpointMs == 0) {
+                _endpointMs = millis();                     // receipt — the break trigger
+                const char* tp = strstr(pay, "\"t\":");      // server's frame-time seconds
+                float t = tp ? atof(tp + 4) : 0.0f;          // 4 = strlen("\"t\":")
+                _endpointFrameMs = (uint32_t)(t * 1000.0f);  // → ms into this capture (trim target)
+            }
+            Serial.printf("[vad] ENDPOINT event: %s\n", pay);   // keep log-only diagnostic (req #8)
         }
     }
 };
