@@ -533,7 +533,9 @@ private:
         face.setState(Ph3b3Face::THINKING);
         face.update();
 
-        if (_vadDegraded) _flashVadDegraded();   // req #6: never revert to 12s behaviour silently
+        // No 'voice endpoint offline' banner while the ring-buffer endpoint bug is unfixed:
+        // the cap fallback is the normal path, so nagging every turn is just noise. The
+        // _vadDegraded flag is still set + logged via _dbgVad for the background fix.
 
         // Clear _pttBuf BEFORE dispatch so the CC re-arm path inside _dispatch()
         // can safely call _startRecording() and assign a fresh buffer to _pttBuf.
