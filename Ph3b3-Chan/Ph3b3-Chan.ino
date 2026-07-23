@@ -922,6 +922,7 @@ bool         g_overlayOpen   = false;  // set by CrescentMenu; suppresses app to
 bool         g_crescentTapped = false;  // set by CrescentMenu on crescent tap; consumed by active app
 
 static CrescentMenu crescentMenu;
+VadStream           vadStream;   // dual-core VAD endpointing streamer (extern'd in VadStream.h)
 static TalkApp      talkApp;
 static NetworkApp   networkApp;
 static KaraokeApp   karaokeApp;
@@ -1192,6 +1193,7 @@ void setup() {
     M5StackChan.Motion.moveX(0, 50);
 
     camServer.begin();   // Phase 2: init CoreS3 camera (shares M5 I2C) + :8080 control server
+    vadStream.begin();   // start the core-0 VAD streaming task (idle until a recording arms it)
 
     appMgr.registerApp(&talkApp);     // 0
     appMgr.registerApp(&networkApp);  // 1

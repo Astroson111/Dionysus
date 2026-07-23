@@ -1,0 +1,176 @@
+#pragma once
+// ── VAD voice-endpointing streamer (Phase 3a: LOG-ONLY, no cutoff) ────────────
+// Streams 16 kHz mic frames to Nyx's /vad/stream over WSS while she records, so
+// the server's Silero VAD can tell when the speaker stopped. Runs on the SECOND
+// CORE so it never steals a cycle from the tight I2S capture loop (the mic-drop
+// landmine): the capture loop only does one fast lock-free ring push per chunk;
+// all TLS/network work happens here on core 0.
+//
+// Phase 3a contract: this only STREAMS and records the endpoint time. It does NOT
+// end the recording. _endpointMs is exposed for Phase 3b to act on later. If the
+// socket fails, VAD is silently unavailable this turn — capture is never affected
+// (push() drops on a full ring; the record buffer is untouched).
+//
+// Hand-rolled minimal WS client (RFC 6455 client subset): upgrade handshake,
+// masked binary send, one small text-frame read. No external library.
+#include <WiFiClientSecure.h>
+#include <M5Unified.h>
+#include "mbedtls/base64.h"
+#include "esp_random.h"
+
+extern String gSrvHost;
+extern int    gSrvPort;
+extern String gSrvUser;
+extern String gSrvPass;
+
+class VadStream {
+public:
+    void begin() {
+        // Persistent worker pinned to core 0 (loopTask runs core 1). Generous stack
+        // for the mbedtls TLS handshake.
+        xTaskCreatePinnedToCore(_trampoline, "vad", 10240, this, 1, &_task, 0);
+    }
+
+    // main core — called from _startRecording()
+    void arm() { _ringHead = _ringTail = 0; _endpointMs = 0; _arm = true; }
+
+    // main core — one FAST push per mic chunk from inside the tight capture loop.
+    // Lock-free SPSC ring; drops silently if full (VAD tolerates gaps, capture does not).
+    void push(const int16_t* s, int n) {
+        if (!_arm) return;
+        uint32_t h = _ringHead;
+        for (int i = 0; i < n; i++) {
+            uint32_t nx = (h + 1) & (RING - 1);
+            if (nx == _ringTail) break;         // full → drop remainder
+            _ring[h] = s[i];
+            h = nx;
+        }
+        _ringHead = h;
+    }
+
+    void     disarm()     { _arm = false; }
+    uint32_t endpointMs() { return _endpointMs; }   // 0 = none seen (Phase 3b reads this)
+
+private:
+    static const uint32_t RING = 8192;   // 16 × 512-sample frames (power of 2), ~512 ms
+    volatile int16_t  _ring[RING];
+    volatile uint32_t _ringHead = 0, _ringTail = 0;
+    volatile bool     _arm = false;
+    volatile uint32_t _endpointMs = 0;
+    TaskHandle_t      _task = nullptr;
+
+    static void _trampoline(void* p) { ((VadStream*)p)->_run(); }
+
+    void _run() {
+        for (;;) {
+            while (!_arm) vTaskDelay(pdMS_TO_TICKS(20));
+            _session();
+            while (_arm) vTaskDelay(pdMS_TO_TICKS(20));  // hold until capture disarms
+        }
+    }
+
+    // pop exactly one 512-sample frame if available
+    int _popFrame(int16_t* out) {
+        uint32_t h = _ringHead, t = _ringTail;
+        if (((h - t) & (RING - 1)) < 512) return 0;
+        for (int i = 0; i < 512; i++) { out[i] = _ring[t]; t = (t + 1) & (RING - 1); }
+        _ringTail = t;
+        return 512;
+    }
+
+    void _session() {
+        WiFiClientSecure cli;
+        cli.setInsecure();            // encrypted; not yet cert-pinned (see Helios CA note)
+        cli.setTimeout(3000);
+        if (!cli.connect(gSrvHost.c_str(), gSrvPort)) {
+            Serial.println("[vad] connect failed — VAD off this turn (capture unaffected)");
+            return;
+        }
+        if (!_handshake(cli)) { Serial.println("[vad] WS handshake failed"); cli.stop(); return; }
+        _wsSend(cli, 0x1, (const uint8_t*)"{\"cmd\":\"reset\"}", 15);
+        Serial.println("[vad] streaming (log-only)");
+
+        int16_t frame[512];
+        uint32_t sent = 0;
+        while (_arm) {
+            if (_popFrame(frame) == 512) {
+                if (!_wsSend(cli, 0x2, (const uint8_t*)frame, 1024)) break;   // binary
+                sent++;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(4));
+            }
+            _pollEndpoint(cli);
+        }
+        // drain the last partial ring, then close
+        while (_popFrame(frame) == 512) { _wsSend(cli, 0x2, (const uint8_t*)frame, 1024); _pollEndpoint(cli); }
+        _wsSend(cli, 0x8, nullptr, 0);   // close
+        cli.stop();
+        Serial.printf("[vad] session end — sent %u frames, endpoint %s\n",
+                      sent, _endpointMs ? "SEEN" : "not seen");
+    }
+
+    int _rd(WiFiClientSecure& cli) {
+        uint32_t t0 = millis();
+        while (!cli.available()) { if (millis() - t0 > 250 || !cli.connected()) return -1; vTaskDelay(1); }
+        return cli.read();
+    }
+
+    bool _handshake(WiFiClientSecure& cli) {
+        uint8_t rnd[16]; for (int i = 0; i < 16; i++) rnd[i] = esp_random() & 0xFF;
+        unsigned char key[32]; size_t kl = 0;
+        mbedtls_base64_encode(key, sizeof(key), &kl, rnd, 16); key[kl] = 0;
+        String up = gSrvUser + ":" + gSrvPass;
+        unsigned char au[200]; size_t al = 0;
+        mbedtls_base64_encode(au, sizeof(au), &al, (const unsigned char*)up.c_str(), up.length()); au[al] = 0;
+        String req = String("GET /vad/stream HTTP/1.1\r\nHost: ") + gSrvHost + ":" + String(gSrvPort) +
+            "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + (char*)key +
+            "\r\nSec-WebSocket-Version: 13\r\nAuthorization: Basic " + (char*)au +
+            "\r\nX-Ph3b3-Device: stackchan\r\n\r\n";
+        cli.print(req);
+        String line = cli.readStringUntil('\n');            // status line
+        bool ok = line.indexOf("101") >= 0;
+        while (cli.connected()) {                            // consume headers to blank line
+            String h = cli.readStringUntil('\n');
+            if (h.length() <= 1) break;
+        }
+        return ok;
+    }
+
+    // Send one WS frame (client → server MUST mask). len<65536.
+    bool _wsSend(WiFiClientSecure& cli, uint8_t opcode, const uint8_t* data, size_t len) {
+        uint8_t hdr[8]; int hl = 0;
+        hdr[hl++] = 0x80 | opcode;
+        uint8_t mask[4]; uint32_t r = esp_random(); memcpy(mask, &r, 4);
+        if (len < 126) { hdr[hl++] = 0x80 | (uint8_t)len; }
+        else { hdr[hl++] = 0x80 | 126; hdr[hl++] = (len >> 8) & 0xFF; hdr[hl++] = len & 0xFF; }
+        memcpy(hdr + hl, mask, 4); hl += 4;
+        if (cli.write(hdr, hl) != (size_t)hl) return false;
+        uint8_t buf[512]; size_t off = 0;
+        while (off < len) {
+            size_t n = (len - off < 512) ? (len - off) : 512;
+            for (size_t i = 0; i < n; i++) buf[i] = data[off + i] ^ mask[(off + i) & 3];
+            if (cli.write(buf, n) != n) return false;
+            off += n;
+        }
+        return true;
+    }
+
+    // Non-blocking-ish read of any server frame; on a text "endpoint" event, stamp the time.
+    void _pollEndpoint(WiFiClientSecure& cli) {
+        if (!cli.available()) return;
+        int b0 = cli.read(); if (b0 < 0) return;
+        int b1 = _rd(cli);   if (b1 < 0) return;
+        uint8_t op = b0 & 0x0F;
+        size_t len = b1 & 0x7F;                              // server frames are unmasked
+        if (len == 126) { int a = _rd(cli), b = _rd(cli); if (a < 0 || b < 0) return; len = (a << 8) | b; }
+        char pay[160]; size_t n = 0;
+        for (size_t i = 0; i < len; i++) { int c = _rd(cli); if (c < 0) break; if (n < sizeof(pay) - 1) pay[n++] = (char)c; }
+        pay[n] = 0;
+        if (op == 0x1 && strstr(pay, "endpoint")) {
+            if (_endpointMs == 0) _endpointMs = millis();
+            Serial.printf("[vad] ENDPOINT event: %s\n", pay);
+        }
+    }
+};
+
+extern VadStream vadStream;   // instance defined in Ph3b3-Chan.ino

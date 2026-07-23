@@ -7,6 +7,7 @@
 #include <WiFiUdp.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include "VadStream.h"   // dual-core VAD endpointing streamer (Phase 3a: log-only)
 
 // Defined once in stackchan_rung4.ino
 extern const char ISRG_ROOT_X1[];
@@ -245,6 +246,7 @@ public:
                 int chunk = min(512, PTT_MAX - _pttSamples);
                 if (chunk <= 0) { _stopRecordingAndDispatch(); break; }
                 M5.Mic.record(&_pttBuf[_pttSamples], chunk, PTT_RATE);
+                vadStream.push(&_pttBuf[_pttSamples], chunk);   // fast lock-free ring push (core-0 sends)
                 _pttSamples += chunk;
                 uint32_t elapsed = millis() - _recStartMs;
                 // ONE sample per capture, ~1s in. getMaxAllocHeap() walks the heap,
@@ -264,6 +266,7 @@ public:
                 // by REC_MIN_MS).
                 int16_t _tx, _ty;
                 if (M5StackChan.Display().getTouch(&_tx, &_ty) && _inConversation && elapsed >= REC_MIN_MS) {
+                    vadStream.disarm();
                     M5.Mic.end();
                     if (_pttBuf) { heap_caps_free(_pttBuf); _pttBuf = nullptr; }
                     _pttSamples = 0;
@@ -297,6 +300,7 @@ public:
     void draw() override {}
 
     void exit() override {
+        vadStream.disarm();
         if (_phase == PH_RECORDING || _phase == PH_AWAITING) {
             M5.Mic.end();
         }
@@ -483,11 +487,13 @@ private:
         face.setState(Ph3b3Face::LISTENING);
         face.clearBubble();
         _phase = PH_RECORDING;
+        vadStream.arm();   // core-0 task opens /vad/stream + streams frames (log-only, no cutoff)
         _dbgState("capturing");
     }
 
     void _stopRecordingAndDispatch() {
         _dbgState("endpointed");
+        vadStream.disarm();   // stop the VAD stream (core-0 task closes the socket)
         M5.Mic.end();
         M5.Speaker.end();
         M5.Speaker.begin();
