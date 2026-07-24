@@ -6,10 +6,14 @@
 // landmine): the capture loop only does one fast lock-free ring push per chunk;
 // all TLS/network work happens here on core 0.
 //
-// Phase 3a contract: this only STREAMS and records the endpoint time. It does NOT
-// end the recording. _endpointMs is exposed for Phase 3b to act on later. If the
-// socket fails, VAD is silently unavailable this turn — capture is never affected
-// (push() drops on a full ring; the record buffer is untouched).
+// The WSS link is PERSISTENT across turns: opened once, re-armed per recording with
+// {"cmd":"reset"} (which is what the server's control channel is for), and rebuilt
+// only if it actually dies. Standing up a fresh TLS context per turn is what broke
+// continuous endpointing — after the first chat turn the heap could no longer field
+// a second context, so connect() failed and every later turn lost its endpoint.
+//
+// If the link fails, VAD is silently unavailable that turn — capture is never
+// affected (push() drops on a full ring; the record buffer is untouched).
 //
 // Hand-rolled minimal WS client (RFC 6455 client subset): upgrade handshake,
 // masked binary send, one small text-frame read. No external library.
@@ -76,14 +80,15 @@ public:
     // to the screen + /vad/turn.
     //   pending | connect | handshake | send | no-event | ok
     const char* why()      { return (const char*)_why; }
-    // Heap sampled immediately BEFORE cli.connect(). A per-turn TLS handshake wants
-    // tens of KB contiguous; if the endpoint works on the first turn after boot and
-    // never again, largest-free-block collapsing across turns is the thing to look at.
+    // Heap sampled at the START of every turn, reused link or not. Largest-free-block
+    // collapsing across a session is what killed the old per-turn TLS handshake; with
+    // a persistent link this should now stay flat, and if it doesn't, that is the
+    // finding.
     uint32_t heapFree()    { return _heapFree; }
     uint32_t heapMax()     { return _heapMax; }
-    // disarm() only sets a flag; the core-0 session still has to unwind, drain the
-    // ring and close before why() is final. Poll this before reading the outcome,
-    // or you race the worker and report "pending" on a turn that actually succeeded.
+    // disarm() only sets a flag; the core-0 worker still has to finish streaming and
+    // drain the ring before why() is final. Poll this before reading the outcome, or
+    // you race the worker and report "pending" on a turn that actually succeeded.
     bool     sessionDone() { return _sessionDone; }
 
 private:
@@ -93,13 +98,19 @@ private:
     volatile bool     _arm = false;
     volatile uint32_t _endpointMs = 0;
     volatile uint32_t _endpointFrameMs = 0;   // frame-time ms of the endpoint (from server "t")
-    volatile bool     _connected = false;     // WSS handshake succeeded this session
+    volatile bool     _connected = false;     // link was usable for this turn
     const char* volatile _why = "pending";    // outcome tag, written core-0 / read core-1
     volatile uint32_t _heapFree = 0, _heapMax = 0;   // sampled just before connect()
     volatile bool     _sessionDone = false;   // core-0 has finished; _why is settled
     volatile uint32_t _armGen = 0;            // bumped by arm() on the main core
     uint32_t          _servedGen = 0;         // core-0 only: last turn this worker served
     TaskHandle_t      _task = nullptr;
+
+    // The PERSISTENT link. Core-0 only — never touched from the main core. Held as
+    // a member, not a per-turn stack object, so one TLS context serves every turn:
+    // standing a fresh one up each time is what exhausted the heap after turn 1.
+    WiFiClientSecure  _cli;
+    bool              _linkUp = false;        // handshaked and believed good
 
     static void _trampoline(void* p) { ((VadStream*)p)->_run(); }
 
@@ -119,15 +130,87 @@ private:
     // matter how the two cores interleave.
     void _run() {
         for (;;) {
-            while (_armGen == _servedGen) vTaskDelay(pdMS_TO_TICKS(5));
+            while (_armGen == _servedGen) {
+                _idleService();        // keep the persistent link healthy between turns
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
             _servedGen = _armGen;      // claim this turn before running it
             if (_arm) {
-                _session();
+                _turn();
             } else {
                 _why = "skipped";      // capture ended before we got scheduled — say so
             }
             _sessionDone = true;       // _why/_heap* are final once we're here, by ANY exit
         }
+    }
+
+    // Between turns: notice a dead socket, and discard anything the server left in
+    // the buffer so a stale frame can't be misread as the NEXT turn's endpoint.
+    void _idleService() {
+        if (!_linkUp) return;
+        if (!_cli.connected()) { _linkUp = false; _cli.stop(); return; }
+        while (_cli.available()) _cli.read();
+    }
+
+    // Bring the persistent link up if it isn't. Returns false with _why set.
+    bool _ensureLink() {
+        if (_linkUp && _cli.connected()) return true;   // reuse — no handshake, no allocation
+        _linkUp = false;
+        _cli.stop();
+        _cli.setInsecure();          // encrypted; not yet cert-pinned (see Helios CA note)
+        _cli.setTimeout(3000);
+        if (!_cli.connect(gSrvHost.c_str(), gSrvPort)) { _why = "connect";   return false; }
+        if (!_handshake(_cli))                         { _why = "handshake"; _cli.stop(); return false; }
+        _linkUp = true;
+        return true;
+    }
+
+    void _dropLink(const char* why) { _why = why; _linkUp = false; _cli.stop(); }
+
+    // One capture on the PERSISTENT link.
+    //
+    // This used to stand up a whole TLS session per turn and tear it down at the
+    // end. That is what actually broke continuous VAD: after the first chat turn
+    // the heap could no longer field a second TLS context, so cli.connect() failed
+    // and every later turn silently lost its endpoint — the same exhaustion that
+    // killed the Argus heartbeat and the /vad/turn POST, while /transcribe and
+    // /chat kept working on their already-established client. The server was always
+    // built for a long-lived socket: its "reset" command re-arms the monitor per
+    // recording. So connect once, reset per turn, and only reconnect if the link
+    // actually dies.
+    void _turn() {
+        // Sampled every turn, reused link or not — this is the number that shows
+        // headroom trending down before anything visibly fails.
+        _heapFree = ESP.getFreeHeap();
+        _heapMax  = ESP.getMaxAllocHeap();
+
+        if (!_ensureLink()) return;
+        _connected = true;
+
+        // Re-arm the server's monitor for THIS recording (fresh Silero state).
+        if (!_wsSend(_cli, 0x1, (const uint8_t*)"{\"cmd\":\"reset\"}", 15)) { _dropLink("send"); return; }
+        _idleService();   // drop anything buffered before this turn's frames start
+
+        int16_t  frame[512];
+        uint32_t sent = 0;
+        while (_arm) {
+            if (_popFrame(frame) == 512) {
+                if (!_wsSend(_cli, 0x2, (const uint8_t*)frame, 1024)) { _dropLink("send"); return; }
+                sent++;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(4));
+            }
+            _pollEndpoint(_cli);
+        }
+        // Drain the last partial ring. NO close frame and NO stop() — the link
+        // stays up for the next turn; tearing it down here is the bug.
+        while (_popFrame(frame) == 512) {
+            if (!_wsSend(_cli, 0x2, (const uint8_t*)frame, 1024)) { _dropLink("send"); return; }
+            _pollEndpoint(_cli);
+        }
+        _why = _endpointMs ? "ok" : "no-event";
+        Serial.printf("[vad] turn end — sent %u frames, endpoint %s, link kept\n",
+                      sent, _endpointMs ? "SEEN" : "not seen");
     }
 
     // pop exactly one 512-sample frame if available
@@ -139,50 +222,6 @@ private:
         for (int i = 0; i < 512; i++) { out[i] = _ring[t]; t = (t + 1) & (RING - 1); }
         _ringTail = t;
         return 512;
-    }
-
-    void _session() {
-        WiFiClientSecure cli;
-        cli.setInsecure();            // encrypted; not yet cert-pinned (see Helios CA note)
-        cli.setTimeout(3000);
-        // Sample the heap BEFORE the TLS handshake allocates. If connect() starts
-        // failing on later turns, this is the number that says whether the heap ran
-        // out (fragmentation / a still-open keep-alive TLS socket from the previous
-        // reply) rather than the network.
-        _heapFree = ESP.getFreeHeap();
-        _heapMax  = ESP.getMaxAllocHeap();
-        if (!cli.connect(gSrvHost.c_str(), gSrvPort)) {
-            _why = "connect";
-            Serial.println("[vad] connect failed — VAD off this turn (capture unaffected)");
-            return;
-        }
-        if (!_handshake(cli)) { _why = "handshake"; Serial.println("[vad] WS handshake failed"); cli.stop(); return; }
-        _connected = true;   // streamOk() → healthy; a cap-exit while this is false = degraded
-        _wsSend(cli, 0x1, (const uint8_t*)"{\"cmd\":\"reset\"}", 15);
-        Serial.println("[vad] streaming (log-only)");
-
-        int16_t frame[512];
-        uint32_t sent = 0;
-        while (_arm) {
-            if (_popFrame(frame) == 512) {
-                if (!_wsSend(cli, 0x2, (const uint8_t*)frame, 1024)) { _why = "send"; break; }   // binary
-                sent++;
-            } else {
-                vTaskDelay(pdMS_TO_TICKS(4));
-            }
-            _pollEndpoint(cli);
-        }
-        // drain the last partial ring, then close
-        while (_popFrame(frame) == 512) { _wsSend(cli, 0x2, (const uint8_t*)frame, 1024); _pollEndpoint(cli); }
-        _wsSend(cli, 0x8, nullptr, 0);   // close
-        cli.stop();
-        // The stream was healthy but Silero never called it: distinct from a
-        // transport failure, and the case that points at the cross-core ring
-        // rather than the network.
-        if (_why && strcmp((const char*)_why, "send") != 0)
-            _why = _endpointMs ? "ok" : "no-event";
-        Serial.printf("[vad] session end — sent %u frames, endpoint %s\n",
-                      sent, _endpointMs ? "SEEN" : "not seen");
     }
 
     int _rd(WiFiClientSecure& cli) {
