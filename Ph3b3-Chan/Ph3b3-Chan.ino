@@ -133,7 +133,7 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
 // stackchan). ARGUS_FW_HASH identifies this build for the panel's drift check.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
-#define ARGUS_FW_HASH       "dio-heapdiag"    // dio-wifi3b + heap profile header (no VAD)
+#define ARGUS_FW_HASH       "dio-vad-diag"    // WIP: VAD stream + per-turn endpoint diagnostics
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
 // Compile-time SC_PH3B3_* are the first-boot SEED only; runtime always reads NVS.
@@ -272,6 +272,54 @@ static void _sendArgusHeartbeat() {
         "{\"battery\":%s,\"charging\":%s,\"rssi\":%d,\"uptime\":%lu,\"firmware_hash\":\"%s\",\"free_heap\":%u}",
         batStr, chgStr, (int)WiFi.RSSI(),
         (unsigned long)(millis() / 1000UL), ARGUS_FW_HASH, (unsigned)ESP.getFreeHeap());
+    http.POST((uint8_t*)body, n);
+    http.end();
+}
+
+// ── VAD per-turn diagnostic ───────────────────────────────────────────────────
+// Dio's voice endpointing fires intermittently and NONE of the three channels
+// that would say why are available on this unit: USB serial is silent, the
+// on-screen banner was dropped as noise, and the DIO_STATE UDP never reaches
+// Nyx. So the outcome of each capture goes to /vad/turn over the same HTTPS
+// path the heartbeat uses — the one channel proven to arrive.
+//
+// Queued, not sent inline: TalkApp fills this in at the end of a capture, and
+// the loop flushes it on the next tick. A diagnostic must not add a TLS
+// handshake to the latency between the user finishing a sentence and Dio
+// answering. METADATA ONLY — no audio, no transcript (see the /vad/stream
+// privacy invariant; the server enforces a field allowlist too).
+static volatile bool sVadPending  = false;
+static bool          sVadOk       = false;
+static uint32_t      sVadEpMs     = 0, sVadDurMs = 0, sVadHeapFree = 0, sVadHeapMax = 0;
+static int           sVadSamples  = 0;
+static const char*   sVadWhy      = "";
+
+void queueVadTurn(bool ok, uint32_t epMs, uint32_t durMs,
+                  uint32_t heapFree, uint32_t heapMax, int samples, const char* why) {
+    sVadOk = ok; sVadEpMs = epMs; sVadDurMs = durMs;
+    sVadHeapFree = heapFree; sVadHeapMax = heapMax; sVadSamples = samples;
+    sVadWhy = why ? why : "";
+    sVadPending = true;     // set LAST — the flusher reads the fields only after this
+}
+
+static void _flushVadTurn() {
+    if (!sVadPending || WiFi.status() != WL_CONNECTED) return;
+    sVadPending = false;
+    WiFiClientSecure tls;
+    tls.setInsecure();
+    tls.setTimeout(6000);
+    HTTPClient http;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/vad/turn", true)) return;
+    http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
+    http.addHeader("X-Ph3b3-Device", "stackchan");
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(6000);
+    char body[224];
+    int n = snprintf(body, sizeof(body),
+        "{\"ok\":%s,\"ep_ms\":%lu,\"dur_ms\":%lu,\"heap_free\":%u,\"heap_max\":%u,"
+        "\"samples\":%d,\"why\":\"%s\",\"fw\":\"%s\"}",
+        sVadOk ? "true" : "false", (unsigned long)sVadEpMs, (unsigned long)sVadDurMs,
+        (unsigned)sVadHeapFree, (unsigned)sVadHeapMax, sVadSamples, sVadWhy, ARGUS_FW_HASH);
     http.POST((uint8_t*)body, n);
     http.end();
 }
@@ -1258,6 +1306,7 @@ void loop() {
     }
 
     wifiSupervisorTick();
+    _flushVadTurn();   // off the voice path: send the last capture's VAD outcome, if any
     camServer.handle();     // service the camera control server (:8080) + monitor tick
 
     crescentMenu.update();  // updates g_overlayOpen + handles mode-switch taps

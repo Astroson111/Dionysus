@@ -9,6 +9,17 @@
 #include <ArduinoJson.h>
 #include "VadStream.h"   // dual-core VAD endpointing streamer (Phase 3a: log-only)
 
+// On-screen per-turn VAD line. 1 while the intermittent endpoint is being chased;
+// set to 0 to silence the readout without disturbing the /vad/turn record.
+#ifndef VAD_DIAG
+#define VAD_DIAG 1
+#endif
+
+// Queue one capture's VAD outcome for the loop to POST to /vad/turn (defined in
+// Ph3b3-Chan.ino, same bridge pattern as camVisionCapture). Metadata only.
+extern void queueVadTurn(bool ok, uint32_t epMs, uint32_t durMs,
+                         uint32_t heapFree, uint32_t heapMax, int samples, const char* why);
+
 // Defined once in stackchan_rung4.ino
 extern const char ISRG_ROOT_X1[];
 extern bool g_overlayOpen;
@@ -277,6 +288,8 @@ public:
                     int keep = (int)(((uint64_t)(epFrame + ENDPOINT_PAD_MS)) * PTT_RATE / 1000);
                     if (keep < _pttSamples) _pttSamples = max(keep, PTT_RATE / 4);  // trim tail; never below the dispatch floor
                     _dbgVad("vadend", elapsed, epFrame, _pttSamples);
+                    vadStream.disarm();   // let the session close + stamp its outcome before we read it
+                    _reportVadTurn("vadend", elapsed, epFrame, _pttSamples);
                     _stopRecordingAndDispatch();
                     break;
                 }
@@ -299,6 +312,8 @@ public:
                     // reverting to old 12s-style behaviour.
                     _vadDegraded = !vadStream.streamOk() || epFrame == 0;
                     _dbgVad(_vadDegraded ? "cap-degraded" : "cap-anomaly", elapsed, epFrame, _pttSamples);
+                    vadStream.disarm();   // let the session close + stamp its outcome before we read it
+                    _reportVadTurn("cap", elapsed, epFrame, _pttSamples);
                     _stopRecordingAndDispatch();
                     break;
                 }
@@ -869,6 +884,41 @@ private:
         for (int i = 0; i < 10; i++) { face.update(); delay(60); }   // ~600 ms visible
         face.clearBubbleNow();
         _vadDegraded = false;
+    }
+
+    // ── Per-turn VAD outcome: on screen AND to the server ────────────────────
+    // The endpoint fires intermittently and the reason was unobservable — serial
+    // is dead, the banner was removed, the UDP line never arrives. This reports
+    // BOTH ways: the screen so you can watch it live at the desk, /vad/turn so a
+    // whole session can be read back afterwards and "1 in 12 worked" stops being
+    // a memory. Runs outside the tight capture loop; the POST itself is queued,
+    // not sent here, so it adds nothing to answer latency.
+    // Set VAD_DIAG 0 to silence the on-screen line without touching the logic —
+    // it IS a nag, deliberately, for as long as this is being chased.
+    void _reportVadTurn(const char* reason, uint32_t elapsedMs, uint32_t epFrameMs, int samples) {
+        // Wait for the core-0 session to settle so why() is the real outcome and not
+        // "pending". Bounded — if it overruns we report what we have rather than
+        // stalling her reply; a "pending" row is itself a finding.
+        uint32_t t0 = millis();
+        while (!vadStream.sessionDone() && millis() - t0 < 500) delay(10);
+        const bool  ok  = vadStream.streamOk();
+        const char* why = vadStream.why();
+        const uint32_t hf = vadStream.heapFree(), hm = vadStream.heapMax();
+        queueVadTurn(ok, epFrameMs, elapsedMs, hf, hm, samples, why);
+#if VAD_DIAG
+        char line[64];
+        if (epFrameMs)
+            snprintf(line, sizeof(line), "vad ok  ep=%lums\nheap %uk/%uk",
+                     (unsigned long)epFrameMs, (unsigned)(hf / 1024), (unsigned)(hm / 1024));
+        else
+            snprintf(line, sizeof(line), "vad OFF %s\nheap %uk/%uk",
+                     why, (unsigned)(hf / 1024), (unsigned)(hm / 1024));
+        face.setBubble(line);
+        for (int i = 0; i < 12; i++) { face.update(); delay(60); }   // ~700 ms visible
+        face.clearBubbleNow();
+#else
+        (void)reason;
+#endif
     }
 
     // Dead-air exit: leave always-listening and go dormant (tap to resume).

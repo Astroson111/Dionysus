@@ -32,7 +32,11 @@ public:
     }
 
     // main core — called from _startRecording()
-    void arm() { _ringHead = _ringTail = 0; _endpointMs = 0; _endpointFrameMs = 0; _connected = false; _arm = true; }
+    void arm() {
+        _ringHead = _ringTail = 0; _endpointMs = 0; _endpointFrameMs = 0; _connected = false;
+        _why = "pending"; _heapFree = 0; _heapMax = 0; _sessionDone = false;
+        _arm = true;
+    }
 
     // main core — one FAST push per mic chunk from inside the tight capture loop.
     // Lock-free SPSC ring; drops silently if full (VAD tolerates gaps, capture does not).
@@ -62,6 +66,24 @@ public:
     // back to the cap); the record loop surfaces a "voice endpoint offline" notice on screen.
     bool     streamOk()   { return _connected; }
 
+    // ── Why THIS turn went the way it did ────────────────────────────────────
+    // Every diagnostic in here used to be a Serial.println, and this unit's USB
+    // serial is silent — so a working turn and a failing one were indistinguishable
+    // from outside, which is why "it endpointed once and never again" was never
+    // chased down. These are read on the main core after the capture and reported
+    // to the screen + /vad/turn.
+    //   pending | connect | handshake | send | no-event | ok
+    const char* why()      { return (const char*)_why; }
+    // Heap sampled immediately BEFORE cli.connect(). A per-turn TLS handshake wants
+    // tens of KB contiguous; if the endpoint works on the first turn after boot and
+    // never again, largest-free-block collapsing across turns is the thing to look at.
+    uint32_t heapFree()    { return _heapFree; }
+    uint32_t heapMax()     { return _heapMax; }
+    // disarm() only sets a flag; the core-0 session still has to unwind, drain the
+    // ring and close before why() is final. Poll this before reading the outcome,
+    // or you race the worker and report "pending" on a turn that actually succeeded.
+    bool     sessionDone() { return _sessionDone; }
+
 private:
     static const uint32_t RING = 8192;   // 16 × 512-sample frames (power of 2), ~512 ms
     volatile int16_t  _ring[RING];
@@ -70,6 +92,9 @@ private:
     volatile uint32_t _endpointMs = 0;
     volatile uint32_t _endpointFrameMs = 0;   // frame-time ms of the endpoint (from server "t")
     volatile bool     _connected = false;     // WSS handshake succeeded this session
+    const char* volatile _why = "pending";    // outcome tag, written core-0 / read core-1
+    volatile uint32_t _heapFree = 0, _heapMax = 0;   // sampled just before connect()
+    volatile bool     _sessionDone = false;   // core-0 has finished; _why is settled
     TaskHandle_t      _task = nullptr;
 
     static void _trampoline(void* p) { ((VadStream*)p)->_run(); }
@@ -78,6 +103,8 @@ private:
         for (;;) {
             while (!_arm) vTaskDelay(pdMS_TO_TICKS(20));
             _session();
+            _sessionDone = true;   // _why/_heap* are final once _session() has returned,
+                                   // by ANY exit — the main core waits on this before reading
             while (_arm) vTaskDelay(pdMS_TO_TICKS(20));  // hold until capture disarms
         }
     }
@@ -97,11 +124,18 @@ private:
         WiFiClientSecure cli;
         cli.setInsecure();            // encrypted; not yet cert-pinned (see Helios CA note)
         cli.setTimeout(3000);
+        // Sample the heap BEFORE the TLS handshake allocates. If connect() starts
+        // failing on later turns, this is the number that says whether the heap ran
+        // out (fragmentation / a still-open keep-alive TLS socket from the previous
+        // reply) rather than the network.
+        _heapFree = ESP.getFreeHeap();
+        _heapMax  = ESP.getMaxAllocHeap();
         if (!cli.connect(gSrvHost.c_str(), gSrvPort)) {
+            _why = "connect";
             Serial.println("[vad] connect failed — VAD off this turn (capture unaffected)");
             return;
         }
-        if (!_handshake(cli)) { Serial.println("[vad] WS handshake failed"); cli.stop(); return; }
+        if (!_handshake(cli)) { _why = "handshake"; Serial.println("[vad] WS handshake failed"); cli.stop(); return; }
         _connected = true;   // streamOk() → healthy; a cap-exit while this is false = degraded
         _wsSend(cli, 0x1, (const uint8_t*)"{\"cmd\":\"reset\"}", 15);
         Serial.println("[vad] streaming (log-only)");
@@ -110,7 +144,7 @@ private:
         uint32_t sent = 0;
         while (_arm) {
             if (_popFrame(frame) == 512) {
-                if (!_wsSend(cli, 0x2, (const uint8_t*)frame, 1024)) break;   // binary
+                if (!_wsSend(cli, 0x2, (const uint8_t*)frame, 1024)) { _why = "send"; break; }   // binary
                 sent++;
             } else {
                 vTaskDelay(pdMS_TO_TICKS(4));
@@ -121,6 +155,11 @@ private:
         while (_popFrame(frame) == 512) { _wsSend(cli, 0x2, (const uint8_t*)frame, 1024); _pollEndpoint(cli); }
         _wsSend(cli, 0x8, nullptr, 0);   // close
         cli.stop();
+        // The stream was healthy but Silero never called it: distinct from a
+        // transport failure, and the case that points at the cross-core ring
+        // rather than the network.
+        if (_why && strcmp((const char*)_why, "send") != 0)
+            _why = _endpointMs ? "ok" : "no-event";
         Serial.printf("[vad] session end — sent %u frames, endpoint %s\n",
                       sent, _endpointMs ? "SEEN" : "not seen");
     }
