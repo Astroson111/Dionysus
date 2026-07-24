@@ -31,11 +31,13 @@ public:
         xTaskCreatePinnedToCore(_trampoline, "vad", 10240, this, 1, &_task, 0);
     }
 
-    // main core — called from _startRecording()
+    // main core — called from _startRecording(), once per capture.
     void arm() {
         _ringHead = _ringTail = 0; _endpointMs = 0; _endpointFrameMs = 0; _connected = false;
         _why = "pending"; _heapFree = 0; _heapMax = 0; _sessionDone = false;
         _arm = true;
+        __sync_synchronize();   // fields above must be visible before the worker claims this turn
+        _armGen++;              // LAST: the generation bump is what wakes core 0
     }
 
     // main core — one FAST push per mic chunk from inside the tight capture loop.
@@ -95,17 +97,36 @@ private:
     const char* volatile _why = "pending";    // outcome tag, written core-0 / read core-1
     volatile uint32_t _heapFree = 0, _heapMax = 0;   // sampled just before connect()
     volatile bool     _sessionDone = false;   // core-0 has finished; _why is settled
+    volatile uint32_t _armGen = 0;            // bumped by arm() on the main core
+    uint32_t          _servedGen = 0;         // core-0 only: last turn this worker served
     TaskHandle_t      _task = nullptr;
 
     static void _trampoline(void* p) { ((VadStream*)p)->_run(); }
 
+    // Wait for a turn we have not served yet, serve it, repeat.
+    //
+    // This used to be `while(!_arm) …; _session(); while(_arm) …;` — an EDGE
+    // handshake, and it dropped turns. After _session() returned, the task
+    // evaluated `while(_arm)` meaning "hold until the capture disarms"; if the
+    // NEXT capture's arm() landed in that window (TLS teardown in cli.stop() can
+    // outlast it), the task read that arm as "not disarmed yet" and waited —
+    // swallowing the whole next turn. No session, no stream, VAD silently off,
+    // freeing only when that turn disarmed, by which point it was over. That is
+    // the "endpoints once after boot and never again" everyone kept hitting.
+    //
+    // A generation counter is durable state instead of an edge: arm() bumps it,
+    // the worker records what it has served, and a bump can never be missed no
+    // matter how the two cores interleave.
     void _run() {
         for (;;) {
-            while (!_arm) vTaskDelay(pdMS_TO_TICKS(20));
-            _session();
-            _sessionDone = true;   // _why/_heap* are final once _session() has returned,
-                                   // by ANY exit — the main core waits on this before reading
-            while (_arm) vTaskDelay(pdMS_TO_TICKS(20));  // hold until capture disarms
+            while (_armGen == _servedGen) vTaskDelay(pdMS_TO_TICKS(5));
+            _servedGen = _armGen;      // claim this turn before running it
+            if (_arm) {
+                _session();
+            } else {
+                _why = "skipped";      // capture ended before we got scheduled — say so
+            }
+            _sessionDone = true;       // _why/_heap* are final once we're here, by ANY exit
         }
     }
 

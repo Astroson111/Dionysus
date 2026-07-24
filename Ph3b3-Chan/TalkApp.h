@@ -299,6 +299,9 @@ public:
                 int16_t _tx, _ty;
                 if (M5StackChan.Display().getTouch(&_tx, &_ty) && _inConversation && elapsed >= REC_MIN_MS) {
                     vadStream.disarm();
+                    // Record tap-ended turns too — otherwise ending a turn by hand
+                    // leaves a hole in the log and the hit rate reads better than it is.
+                    _reportVadTurn("tap", elapsed, vadStream.endpointFrameMs(), _pttSamples);
                     M5.Mic.end();
                     if (_pttBuf) { heap_caps_free(_pttBuf); _pttBuf = nullptr; }
                     _pttSamples = 0;
