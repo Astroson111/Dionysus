@@ -45,6 +45,10 @@ public:
             _ring[h] = s[i];
             h = nx;
         }
+        // RELEASE barrier: on the dual Xtensa cores, `volatile` blocks compiler reordering
+        // but emits NO hardware fence — core-0 could see the new _ringHead before these
+        // _ring[] writes land, then _popFrame reads stale/garbage slots. MEMW fixes it.
+        __sync_synchronize();
         _ringHead = h;
     }
 
@@ -82,6 +86,8 @@ private:
     int _popFrame(int16_t* out) {
         uint32_t h = _ringHead, t = _ringTail;
         if (((h - t) & (RING - 1)) < 512) return 0;
+        __sync_synchronize();   // ACQUIRE: pair with push()'s RELEASE — the _ring[] reads below
+                                // must observe the writes that preceded this _ringHead value
         for (int i = 0; i < 512; i++) { out[i] = _ring[t]; t = (t + 1) & (RING - 1); }
         _ringTail = t;
         return 512;

@@ -245,8 +245,15 @@ public:
             while (_phase == PH_RECORDING && _pttBuf) {
                 int chunk = min(512, PTT_MAX - _pttSamples);
                 if (chunk <= 0) { _stopRecordingAndDispatch(); break; }
-                M5.Mic.record(&_pttBuf[_pttSamples], chunk, PTT_RATE);
-                vadStream.push(&_pttBuf[_pttSamples], chunk);   // fast lock-free ring push (core-0 sends)
+                // Record into an internal-SRAM staging chunk, NOT straight into the PSRAM
+                // _pttBuf: reading _pttBuf on core-1 immediately after record() returned
+                // stale/garbage to the VAD push (DMA/PSRAM cache-timing) even though the
+                // finished buffer was correct. SRAM is CPU-coherent at once, so the VAD sees
+                // real audio; we then copy it to PSRAM for the /transcribe WAV.
+                static int16_t chunkBuf[512];
+                M5.Mic.record(chunkBuf, chunk, PTT_RATE);
+                memcpy(&_pttBuf[_pttSamples], chunkBuf, chunk * sizeof(int16_t));  // → PSRAM for the capture WAV
+                vadStream.push(chunkBuf, chunk);                                    // coherent SRAM source for the VAD stream
                 _pttSamples += chunk;
                 uint32_t elapsed = millis() - _recStartMs;
                 // ONE sample per capture, ~1s in. getMaxAllocHeap() walks the heap,
