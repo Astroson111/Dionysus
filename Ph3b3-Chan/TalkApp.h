@@ -320,7 +320,11 @@ private:
     // captures rode to the cap anyway. A recording ends only at REC_CAP_MS or an
     // early tap. The always-listening ONSET (wake) still uses a high-passed ambient
     // floor, so HP_ALPHA / VAD_FLOOR_MIN / VAD_CALIBRATE_MS remain for that path.
-    static constexpr uint32_t REC_CAP_MS       = 12000;  // hard 12s capture cap; tap to end sooner
+    // Cap history: 6s clipped real utterances, so it went to 12s while the endpoint
+    // was unavailable; 12s made every turn wait out the full window (measured: four
+    // consecutive captures at 11.65-11.94s). 8s is the operator's middle — long
+    // enough for a normal sentence, short enough not to feel like a hang.
+    static constexpr uint32_t REC_CAP_MS       = 8000;   // hard 8s capture cap; tap to end sooner
     static constexpr uint32_t REC_MIN_MS       = 1000;   // ignore a screen tap in the first 1s (entry-bounce reject)
     static constexpr uint32_t VAD_CALIBRATE_MS = 200;    // AWAITING ambient-floor window (onset/wake only)
     static constexpr float    VAD_FLOOR_MIN    = 0.0010f;// min high-passed ambient floor for onset detection
