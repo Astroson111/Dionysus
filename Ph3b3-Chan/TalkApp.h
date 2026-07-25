@@ -536,7 +536,28 @@ private:
         face.setState(Ph3b3Face::LISTENING);
         face.clearBubble();
         _phase = PH_RECORDING;
-        vadStream.arm();   // core-0 task opens /vad/stream + streams frames (log-only, no cutoff)
+
+        // ── Hand the TLS budget to VAD for the duration of this capture ───────
+        // setReuse(true) keeps this socket alive across turns so a long reply's
+        // /tts/chunk calls don't re-handshake. The cost, measured: a resident TLS
+        // context takes ~41 KB of largest-contiguous internal RAM — largest block was
+        // 77.8 KB during turn 1's capture (no socket yet) and 36.9 KB on every turn
+        // after, pinned to the byte. This chip cannot field two contexts, which is the
+        // entire reason the endpoint only ever fired on the first turn.
+        //
+        // They are never needed simultaneously: VAD streams DURING the capture,
+        // /transcribe and /chat/stream run AFTER it. So release here and let VAD have
+        // the 41 KB; VAD releases at the end of the capture and we re-handshake for
+        // the dispatch. Cost is one handshake per turn — the intra-reply chunk reuse
+        // that setReuse exists for is untouched.
+        _http.setReuse(false);   // make end() actually tear it down, not park it
+        _http.end();
+        _tls.setTimeout(500);    // cap close-notify; a slow peer must not stall the turn
+        _tls.stop();
+        _tls.setTimeout(90);     // restore for the real requests
+        _http.setReuse(true);
+
+        vadStream.arm();   // core-0 task opens /vad/stream + streams frames
         _dbgState("capturing");
     }
 

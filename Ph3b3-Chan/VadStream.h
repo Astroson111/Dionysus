@@ -92,7 +92,12 @@ public:
     bool     sessionDone() { return _sessionDone; }
 
 private:
-    static const uint32_t RING = 8192;   // 16 × 512-sample frames (power of 2), ~512 ms
+    // 4 × 512-sample frames (power of 2), ~128 ms. Was 8192 (~512 ms) = 16 KB of
+    // STATIC internal RAM, which is memory the mbedtls handshake needs more than the
+    // stream needs depth: the worker drains a frame every ~4 ms, so four frames is
+    // ample slack, and push() drops on a full ring — VAD tolerates gaps, capture is
+    // never affected. Frees 12 KB.
+    static const uint32_t RING = 2048;
     volatile int16_t  _ring[RING];
     volatile uint32_t _ringHead = 0, _ringTail = 0;
     volatile bool     _arm = false;
@@ -167,6 +172,17 @@ private:
 
     void _dropLink(const char* why) { _why = why; _linkUp = false; _cli.stop(); }
 
+    // Clean release: WS close frame, then tear the TLS context down so the heap
+    // goes back. Close-notify wait is capped — a slow peer must not hold the
+    // memory (and the turn) hostage.
+    void _closeLink() {
+        if (!_linkUp) return;
+        _wsSend(_cli, 0x8, nullptr, 0);   // WS close
+        _cli.setTimeout(500);
+        _cli.stop();
+        _linkUp = false;
+    }
+
     // One capture on the PERSISTENT link.
     //
     // This used to stand up a whole TLS session per turn and tear it down at the
@@ -209,7 +225,15 @@ private:
             _pollEndpoint(_cli);
         }
         _why = _endpointMs ? "ok" : "no-event";
-        Serial.printf("[vad] turn end — sent %u frames, endpoint %s, link kept\n",
+        // Hand the memory BACK before /transcribe and /chat run. Measured: a resident
+        // TLS context costs ~41 KB of largest-contiguous internal RAM (77.8 KB free
+        // during turn 1's capture vs 36.9 KB once one is held), and this chip cannot
+        // field two. Keeping the link open across turns — which is what the previous
+        // commit did — just moved the starvation onto TalkApp and the WiFi supplicant.
+        // The two are never needed at once: VAD streams during the capture, TalkApp
+        // talks after it. So each side releases at the handover.
+        _closeLink();
+        Serial.printf("[vad] turn end — sent %u frames, endpoint %s, link released\n",
                       sent, _endpointMs ? "SEEN" : "not seen");
     }
 
