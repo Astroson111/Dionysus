@@ -44,6 +44,7 @@
 #include <DNSServer.h>
 #include <WebServer.h>
 #include <esp_wifi.h>
+#include <esp_system.h>   // esp_reset_reason() — why the last boot ended (shown on the splash)
 
 #include "ph3b3_face.h"
 #include "AppBase.h"
@@ -133,7 +134,7 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
 // stackchan). ARGUS_FW_HASH identifies this build for the panel's drift check.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
-#define ARGUS_FW_HASH       "dio-wifi3b"      // 3 saved networks + ladder; keyboard handoff fixed
+#define ARGUS_FW_HASH       "dio-vad-quiet"   // VAD serialized + 2K ring; on-screen diagnostics off
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
 // Compile-time SC_PH3B3_* are the first-boot SEED only; runtime always reads NVS.
@@ -272,6 +273,54 @@ static void _sendArgusHeartbeat() {
         "{\"battery\":%s,\"charging\":%s,\"rssi\":%d,\"uptime\":%lu,\"firmware_hash\":\"%s\",\"free_heap\":%u}",
         batStr, chgStr, (int)WiFi.RSSI(),
         (unsigned long)(millis() / 1000UL), ARGUS_FW_HASH, (unsigned)ESP.getFreeHeap());
+    http.POST((uint8_t*)body, n);
+    http.end();
+}
+
+// ── VAD per-turn diagnostic ───────────────────────────────────────────────────
+// Dio's voice endpointing fires intermittently and NONE of the three channels
+// that would say why are available on this unit: USB serial is silent, the
+// on-screen banner was dropped as noise, and the DIO_STATE UDP never reaches
+// Nyx. So the outcome of each capture goes to /vad/turn over the same HTTPS
+// path the heartbeat uses — the one channel proven to arrive.
+//
+// Queued, not sent inline: TalkApp fills this in at the end of a capture, and
+// the loop flushes it on the next tick. A diagnostic must not add a TLS
+// handshake to the latency between the user finishing a sentence and Dio
+// answering. METADATA ONLY — no audio, no transcript (see the /vad/stream
+// privacy invariant; the server enforces a field allowlist too).
+static volatile bool sVadPending  = false;
+static bool          sVadOk       = false;
+static uint32_t      sVadEpMs     = 0, sVadDurMs = 0, sVadHeapFree = 0, sVadHeapMax = 0;
+static int           sVadSamples  = 0;
+static const char*   sVadWhy      = "";
+
+void queueVadTurn(bool ok, uint32_t epMs, uint32_t durMs,
+                  uint32_t heapFree, uint32_t heapMax, int samples, const char* why) {
+    sVadOk = ok; sVadEpMs = epMs; sVadDurMs = durMs;
+    sVadHeapFree = heapFree; sVadHeapMax = heapMax; sVadSamples = samples;
+    sVadWhy = why ? why : "";
+    sVadPending = true;     // set LAST — the flusher reads the fields only after this
+}
+
+static void _flushVadTurn() {
+    if (!sVadPending || WiFi.status() != WL_CONNECTED) return;
+    sVadPending = false;
+    WiFiClientSecure tls;
+    tls.setInsecure();
+    tls.setTimeout(6000);
+    HTTPClient http;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/vad/turn", true)) return;
+    http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
+    http.addHeader("X-Ph3b3-Device", "stackchan");
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(6000);
+    char body[224];
+    int n = snprintf(body, sizeof(body),
+        "{\"ok\":%s,\"ep_ms\":%lu,\"dur_ms\":%lu,\"heap_free\":%u,\"heap_max\":%u,"
+        "\"samples\":%d,\"why\":\"%s\",\"fw\":\"%s\"}",
+        sVadOk ? "true" : "false", (unsigned long)sVadEpMs, (unsigned long)sVadDurMs,
+        (unsigned)sVadHeapFree, (unsigned)sVadHeapMax, sVadSamples, sVadWhy, ARGUS_FW_HASH);
     http.POST((uint8_t*)body, n);
     http.end();
 }
@@ -922,6 +971,7 @@ bool         g_overlayOpen   = false;  // set by CrescentMenu; suppresses app to
 bool         g_crescentTapped = false;  // set by CrescentMenu on crescent tap; consumed by active app
 
 static CrescentMenu crescentMenu;
+VadStream           vadStream;   // dual-core VAD endpointing streamer (extern'd in VadStream.h)
 static TalkApp      talkApp;
 static NetworkApp   networkApp;
 static KaraokeApp   karaokeApp;
@@ -1087,6 +1137,35 @@ void setup() {
     d.setTextColor(TFT_WHITE, TFT_BLACK);
     d.drawString("homing servos...", d.width() / 2, d.height() / 2 + 16);
 
+    // Why did the LAST boot end? PANIC / TASK_WDT / INT_WDT = firmware crashed,
+    // BROWNOUT = power, POWERON / EXT = clean start. Kept because on this unit the
+    // screen is the only working instrument (USB serial is silent, and opening the
+    // port to look forces download mode), but OFF by default: a reset-reason line
+    // on every boot is debug scaffolding, not part of her boot. Flip to 1 when a
+    // crash needs chasing.
+#ifndef BOOT_RST_DIAG
+#define BOOT_RST_DIAG 0
+#endif
+#if BOOT_RST_DIAG
+    {
+        esp_reset_reason_t rr = esp_reset_reason();
+        const char* rs =
+            rr == ESP_RST_POWERON  ? "POWERON"  : rr == ESP_RST_EXT      ? "EXT"      :
+            rr == ESP_RST_SW       ? "SW"       : rr == ESP_RST_PANIC    ? "PANIC"    :
+            rr == ESP_RST_INT_WDT  ? "INT_WDT"  : rr == ESP_RST_TASK_WDT ? "TASK_WDT" :
+            rr == ESP_RST_WDT      ? "WDT"      : rr == ESP_RST_BROWNOUT ? "BROWNOUT" :
+            rr == ESP_RST_DEEPSLEEP? "DEEPSLEEP": "UNKNOWN";
+        bool bad = (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT ||
+                    rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT || rr == ESP_RST_BROWNOUT);
+        char l[64];
+        snprintf(l, sizeof(l), "last reset: %s   heap %uk", rs, (unsigned)(ESP.getFreeHeap() / 1024));
+        d.setTextColor(bad ? TFT_RED : TFT_DARKGREY, TFT_BLACK);
+        d.drawString(l, d.width() / 2, d.height() / 2 + 34);
+        d.setTextColor(TFT_WHITE, TFT_BLACK);
+        Serial.printf("[boot] last reset: %s heap=%u\n", rs, (unsigned)ESP.getFreeHeap());
+    }
+#endif
+
     gentleHome();
     // Brownout mitigation (audit #2 / README landmine f3767ae): once homed, drop
     // servo HOLD current so it isn't stacked on the WiFi-connect current spike +
@@ -1192,6 +1271,7 @@ void setup() {
     M5StackChan.Motion.moveX(0, 50);
 
     camServer.begin();   // Phase 2: init CoreS3 camera (shares M5 I2C) + :8080 control server
+    vadStream.begin();   // start the core-0 VAD streaming task (idle until a recording arms it)
 
     appMgr.registerApp(&talkApp);     // 0
     appMgr.registerApp(&networkApp);  // 1
@@ -1256,6 +1336,7 @@ void loop() {
     }
 
     wifiSupervisorTick();
+    _flushVadTurn();   // off the voice path: send the last capture's VAD outcome, if any
     camServer.handle();     // service the camera control server (:8080) + monitor tick
 
     crescentMenu.update();  // updates g_overlayOpen + handles mode-switch taps
