@@ -134,7 +134,7 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
 // stackchan). ARGUS_FW_HASH identifies this build for the panel's drift check.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
-#define ARGUS_FW_HASH       "dio-vad-serial"  // VAD: serialized TLS (one context at a time) + 2K ring
+#define ARGUS_FW_HASH       "dio-vad-quiet"   // VAD serialized + 2K ring; on-screen diagnostics off
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
 // Compile-time SC_PH3B3_* are the first-boot SEED only; runtime always reads NVS.
@@ -1137,11 +1137,16 @@ void setup() {
     d.setTextColor(TFT_WHITE, TFT_BLACK);
     d.drawString("homing servos...", d.width() / 2, d.height() / 2 + 16);
 
-    // Why did the LAST boot end? On this unit the screen is the only working
-    // instrument — USB serial is silent, and opening the port to look forces
-    // download mode instead. PANIC / TASK_WDT / INT_WDT means firmware crashed;
-    // BROWNOUT means power; POWERON or EXT means a clean start. Printed before
-    // anything else can fail, with the heap we booted with beside it.
+    // Why did the LAST boot end? PANIC / TASK_WDT / INT_WDT = firmware crashed,
+    // BROWNOUT = power, POWERON / EXT = clean start. Kept because on this unit the
+    // screen is the only working instrument (USB serial is silent, and opening the
+    // port to look forces download mode), but OFF by default: a reset-reason line
+    // on every boot is debug scaffolding, not part of her boot. Flip to 1 when a
+    // crash needs chasing.
+#ifndef BOOT_RST_DIAG
+#define BOOT_RST_DIAG 0
+#endif
+#if BOOT_RST_DIAG
     {
         esp_reset_reason_t rr = esp_reset_reason();
         const char* rs =
@@ -1159,6 +1164,7 @@ void setup() {
         d.setTextColor(TFT_WHITE, TFT_BLACK);
         Serial.printf("[boot] last reset: %s heap=%u\n", rs, (unsigned)ESP.getFreeHeap());
     }
+#endif
 
     gentleHome();
     // Brownout mitigation (audit #2 / README landmine f3767ae): once homed, drop

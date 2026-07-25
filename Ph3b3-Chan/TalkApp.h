@@ -9,10 +9,12 @@
 #include <ArduinoJson.h>
 #include "VadStream.h"   // dual-core VAD endpointing streamer (Phase 3a: log-only)
 
-// On-screen per-turn VAD line. 1 while the intermittent endpoint is being chased;
-// set to 0 to silence the readout without disturbing the /vad/turn record.
+// On-screen per-turn VAD line. OFF: her face is the product, and a diagnostic
+// bubble after every reply is noise once the endpoint works. Set to 1 to bring it
+// back while chasing something. The /vad/turn record is unaffected either way —
+// that one is server-side and invisible, which is where a diagnostic belongs.
 #ifndef VAD_DIAG
-#define VAD_DIAG 1
+#define VAD_DIAG 0
 #endif
 
 // Queue one capture's VAD outcome for the loop to POST to /vad/turn (defined in
