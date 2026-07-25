@@ -30,6 +30,7 @@ Ph3b3-Chan/          the Arduino sketch (open this folder in the IDE)
   AppManager.h       cooperative app/state manager
   CrescentMenu.h     the mode drawer (swipe the top-left crescent to open)
   TalkApp.h          voice pipeline: tap→record→/transcribe→/chat/stream→play
+  VadStream.h        core-0 mic streamer → /vad/stream; the endpoint that ends a turn
   KaraokeApp.h       SD-card karaoke
   NetworkApp.h       "Network" scan-intent stub (NOT WiFi config — see Settings)
   GhostApp.h         "ghost hunting" mode (unregistered by default)
@@ -123,6 +124,22 @@ esptool --port /dev/ttyACM0 read-mac     # Dio = 44:1b:f6:e5:56:60
 - Row/array names must not be `LOW`/`HIGH` — those are Arduino GPIO macros.
 
 ## Voice & session
+- **A turn ends when you stop talking.** While she records, `VadStream` streams 16 kHz mic
+  frames to the server over a WebSocket (`/vad/stream`) on the *second core*, so the tight
+  I2S capture loop is never starved. The server runs neural VAD on them and pushes back
+  `{"event":"endpoint","t":<sec>}` the instant speech stops; she trims the recording to that
+  **frame-time** (plus a short pad, so trailing consonants survive) rather than to when the
+  event arrived, which would lag by the round trip. Typical turn: ~2–4 s of audio, ending
+  ~1 s after your last word. `REC_CAP_MS` (8 s) is a **backstop**, not the normal exit — a
+  cap-exit means the endpoint didn't fire. A screen tap still ends a turn early.
+  - Why neural and not an energy/silence threshold: a fan or HEPA unit holds the level above
+    any silence floor, even high-passed, so an energy VAD never fires in a real room. This
+    judges *speech vs noise*, which room hum can't fool.
+  - **One TLS connection at a time.** The mic stream and the `/transcribe`+`/chat` calls each
+    need their own encrypted socket, and the ESP32-S3 has internal RAM for exactly one. They
+    never overlap — the stream runs *during* the capture, the requests *after* it — so each
+    side releases at the handover. Adding another concurrent HTTPS feature to the capture
+    path means re-measuring the heap first; there is no headroom for a third.
 - **Long stories play whole.** Replies stream as chunked TTS (a manifest chunk, then lazy
   `GET /tts/chunk/{sid}/{n}`), played first-chunk-while-fetching-next. There is **no wall-clock
   cap** on the reply: an **inter-chunk watchdog** resets on every byte from the server and tears down
@@ -138,5 +155,17 @@ esptool --port /dev/ttyACM0 read-mac     # Dio = 44:1b:f6:e5:56:60
 ## Server
 Dio targets the Ph3b3 server at `https://<host>:7331` (mkcert TLS, `setInsecure()`); WiFi is set
 via **Settings → WiFi** (on-screen keyboard, three saved networks) and host/port/device key via
-the `Dio-Setup` captive portal, stored atomically in NVS. Voice endpoints: `POST /transcribe`, `POST /chat/stream` +
-`GET /tts/chunk/{sid}/{n}` (chunked TTS so long replies stream instead of timing out).
+the `Dio-Setup` captive portal, stored atomically in NVS.
+
+Endpoints, in the order one conversational turn uses them:
+
+| # | Endpoint | When | What it does |
+|---|----------|------|--------------|
+| 1 | `WS /vad/stream` | while recording | Mic frames up, `{"event":"endpoint","t":…}` back — this is what ends the turn. Audio is processed in memory and discarded; only the finished capture in step 2 is ever persisted. |
+| 2 | `POST /transcribe` | capture done | The trimmed recording → text. |
+| 3 | `POST /chat/stream` | after transcribe | Reasoning; returns a manifest plus the first audio chunk, with per-chunk caption text ahead of its audio so captions track her voice. |
+| 4 | `GET /tts/chunk/{sid}/{n}` | during playback | Remaining chunks, fetched lazily so a long reply starts fast and never has to fit in RAM. |
+| — | `POST /argus/heartbeat` | every 60 s | Fleet telemetry (battery, RSSI, uptime, firmware). Not part of a turn. |
+
+Steps 1 and 2–4 deliberately do not hold sockets at the same time — see the TLS note under
+**Voice & session**.
