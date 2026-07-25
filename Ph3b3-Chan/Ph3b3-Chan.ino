@@ -44,6 +44,7 @@
 #include <DNSServer.h>
 #include <WebServer.h>
 #include <esp_wifi.h>
+#include <esp_system.h>   // esp_reset_reason() — why the last boot ended (shown on the splash)
 
 #include "ph3b3_face.h"
 #include "AppBase.h"
@@ -133,7 +134,7 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
 // stackchan). ARGUS_FW_HASH identifies this build for the panel's drift check.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
-#define ARGUS_FW_HASH       "dio-vad-link"    // WIP: persistent VAD link (no per-turn TLS) + diagnostics
+#define ARGUS_FW_HASH       "dio-vad-rst"     // WIP: persistent VAD link + boot reset-reason on splash
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
 // Compile-time SC_PH3B3_* are the first-boot SEED only; runtime always reads NVS.
@@ -1135,6 +1136,29 @@ void setup() {
     d.setTextSize(1);
     d.setTextColor(TFT_WHITE, TFT_BLACK);
     d.drawString("homing servos...", d.width() / 2, d.height() / 2 + 16);
+
+    // Why did the LAST boot end? On this unit the screen is the only working
+    // instrument — USB serial is silent, and opening the port to look forces
+    // download mode instead. PANIC / TASK_WDT / INT_WDT means firmware crashed;
+    // BROWNOUT means power; POWERON or EXT means a clean start. Printed before
+    // anything else can fail, with the heap we booted with beside it.
+    {
+        esp_reset_reason_t rr = esp_reset_reason();
+        const char* rs =
+            rr == ESP_RST_POWERON  ? "POWERON"  : rr == ESP_RST_EXT      ? "EXT"      :
+            rr == ESP_RST_SW       ? "SW"       : rr == ESP_RST_PANIC    ? "PANIC"    :
+            rr == ESP_RST_INT_WDT  ? "INT_WDT"  : rr == ESP_RST_TASK_WDT ? "TASK_WDT" :
+            rr == ESP_RST_WDT      ? "WDT"      : rr == ESP_RST_BROWNOUT ? "BROWNOUT" :
+            rr == ESP_RST_DEEPSLEEP? "DEEPSLEEP": "UNKNOWN";
+        bool bad = (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT ||
+                    rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT || rr == ESP_RST_BROWNOUT);
+        char l[64];
+        snprintf(l, sizeof(l), "last reset: %s   heap %uk", rs, (unsigned)(ESP.getFreeHeap() / 1024));
+        d.setTextColor(bad ? TFT_RED : TFT_DARKGREY, TFT_BLACK);
+        d.drawString(l, d.width() / 2, d.height() / 2 + 34);
+        d.setTextColor(TFT_WHITE, TFT_BLACK);
+        Serial.printf("[boot] last reset: %s heap=%u\n", rs, (unsigned)ESP.getFreeHeap());
+    }
 
     gentleHome();
     // Brownout mitigation (audit #2 / README landmine f3767ae): once homed, drop
