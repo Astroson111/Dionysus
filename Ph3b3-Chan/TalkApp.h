@@ -73,6 +73,24 @@ public:
         _http.setReuse(true);
     }
 
+    // ── Heap profile ─────────────────────────────────────────────────────────
+    // Internal RAM at the three moments that decide whether a second TLS context
+    // can ever fit: idle between turns, during a capture, and just after a reply
+    // (when TalkApp's keep-alive socket from setReuse(true) is resident).
+    //
+    // Reported as a HEADER on the /transcribe request she already makes, over the
+    // socket she already holds. Deliberately NOT a POST of its own: a probe that
+    // needs a fresh TLS context would fail for exactly the reason we are measuring,
+    // which is the mistake the /vad/turn instrument made.
+    struct HeapMark { uint32_t freeB = 0, maxB = 0; };
+    HeapMark _hIdle, _hCap, _hReply;
+    bool     _hCapTaken = false;
+
+    static void _hMark(HeapMark& m) {
+        m.freeB = ESP.getFreeHeap();
+        m.maxB  = ESP.getMaxAllocHeap();   // largest contiguous — the number mbedtls needs
+    }
+
     // Audio arbitration for the pet purr: the mic and speaker share the I2S bus, so
     // a purr may only touch the speaker when the mic is OFF. That's exactly PH_IDLE
     // (resting, waiting for a tap) — never AWAITING/RECORDING (mic live) or playback.
@@ -134,6 +152,12 @@ public:
 
         case PH_AWAITING: {
             face.setState(Ph3b3Face::IDLE);
+            // Idle baseline, once a second — cheap enough here (no tight loop, mic
+            // monitoring only) and this is the true between-turns resting state.
+            {
+                static uint32_t _hIdleLast = 0;
+                if (millis() - _hIdleLast > 1000) { _hIdleLast = millis(); _hMark(_hIdle); }
+            }
             if (millis() - _lastTalkMs > SESSION_IDLE_RESET_MS) {
                 _sessionId  = "sc-" + String(millis(), HEX);
                 _lastTalkMs = millis();
@@ -223,6 +247,10 @@ public:
                 M5.Mic.record(&_pttBuf[_pttSamples], chunk, PTT_RATE);
                 _pttSamples += chunk;
                 uint32_t elapsed = millis() - _recStartMs;
+                // ONE sample per capture, ~1s in. getMaxAllocHeap() walks the heap,
+                // and this is the tight loop that must not be starved (the mic-DMA
+                // overflow landmine) — so exactly once, never per chunk.
+                if (!_hCapTaken && elapsed > 1000) { _hCapTaken = true; _hMark(_hCap); }
 
                 // Energy-based endpointing was scrapped (2026-07-19): a fan/HEPA
                 // basement keeps the level above any silence floor — even high-passed —
@@ -555,6 +583,18 @@ private:
         _http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
         _http.addHeader("Content-Type", "application/json");
         _http.addHeader("X-Ph3b3-Device", "stackchan");
+        // Heap profile for THIS turn, on the socket we already hold. reply= is from
+        // the PREVIOUS turn's playback (0 on the first turn), which is the number
+        // that matters: it's the headroom a second TLS context would have to fit in.
+        {
+            char hb[96];
+            snprintf(hb, sizeof(hb), "idle=%u/%u cap=%u/%u reply=%u/%u",
+                     (unsigned)_hIdle.freeB,  (unsigned)_hIdle.maxB,
+                     (unsigned)_hCap.freeB,   (unsigned)_hCap.maxB,
+                     (unsigned)_hReply.freeB, (unsigned)_hReply.maxB);
+            _http.addHeader("X-Ph3b3-Heap", hb);
+        }
+        _hCapTaken = false;   // re-arm the one-shot for the next capture
         _http.setConnectTimeout(20000);
         _http.setTimeout(30000);
 
@@ -671,10 +711,12 @@ private:
             _convLastValidMs = millis();
             face.releaseGaze();   // release any gaze lock so LISTENING settle fires in loop()
             Serial.println("[D5] CC re-arm → LISTEN");
+            _hMark(_hReply);      // playback drained, keep-alive socket resident — the tight spot
             _startRecording();
             return;
         }
 
+        _hMark(_hReply);          // same measurement on the non-re-arm exit
         Serial.printf("[D5] conv end ok=%d inConv=%d\n", (int)ok, (int)_inConversation);
         face.setState(ok ? Ph3b3Face::IDLE : Ph3b3Face::ERROR);
         _phase = ok ? PH_DONE : PH_ERROR;
