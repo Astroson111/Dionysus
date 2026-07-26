@@ -20,7 +20,8 @@
 // Queue one capture's VAD outcome for the loop to POST to /vad/turn (defined in
 // Ph3b3-Chan.ino, same bridge pattern as camVisionCapture). Metadata only.
 extern void queueVadTurn(bool ok, uint32_t epMs, uint32_t durMs,
-                         uint32_t heapFree, uint32_t heapMax, int samples, const char* why);
+                         uint32_t heapFree, uint32_t heapMax, int samples,
+                         const char* why, const char* end);
 
 // Defined once in stackchan_rung4.ino
 extern const char ISRG_ROOT_X1[];
@@ -930,7 +931,13 @@ private:
         const bool  ok  = vadStream.streamOk();
         const char* why = vadStream.why();
         const uint32_t hf = vadStream.heapFree(), hm = vadStream.heapMax();
-        queueVadTurn(ok, epFrameMs, elapsedMs, hf, hm, samples, why);
+        // `reason` is HOW THE CAPTURE ENDED (vadend / tap / cap) and it used to be
+        // dropped here, which made the instrument lie: a turn the user ended with a
+        // tap reported why="no-event" identically to one that rode the 8 s backstop,
+        // so tap-ended turns counted against the VAD. They are not misses — the VAD
+        // was never given the chance. Send it alongside why() and let the server
+        // separate them.
+        queueVadTurn(ok, epFrameMs, elapsedMs, hf, hm, samples, why, reason);
 #if VAD_DIAG
         char line[64];
         if (epFrameMs)

@@ -134,7 +134,7 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
 // stackchan). ARGUS_FW_HASH identifies this build for the panel's drift check.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
-#define ARGUS_FW_HASH       "dio-vad-quiet"   // VAD serialized + 2K ring; on-screen diagnostics off
+#define ARGUS_FW_HASH       "dio-vadinst"     // VAD instrument: turn ring + retry, tap/cap separated
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
 // Compile-time SC_PH3B3_* are the first-boot SEED only; runtime always reads NVS.
@@ -289,40 +289,79 @@ static void _sendArgusHeartbeat() {
 // handshake to the latency between the user finishing a sentence and Dio
 // answering. METADATA ONLY — no audio, no transcript (see the /vad/stream
 // privacy invariant; the server enforces a field allowlist too).
-static volatile bool sVadPending  = false;
-static bool          sVadOk       = false;
-static uint32_t      sVadEpMs     = 0, sVadDurMs = 0, sVadHeapFree = 0, sVadHeapMax = 0;
-static int           sVadSamples  = 0;
-static const char*   sVadWhy      = "";
+//
+// A RING, not a single slot. The original held exactly one turn, so a capture
+// that finished before the loop flushed the previous one silently overwrote it
+// — which is why the recorded rate never matched the server journal and the
+// instrument had to be read from the journal instead of from itself. Eight
+// slots of ~32 B; heap here is precious, this is static and tiny.
+struct VadTurnRec {
+    bool        ok;
+    uint32_t    epMs, durMs, heapFree, heapMax;
+    int         samples;
+    const char* why;    // string literals only — never freed, safe to hold across ticks
+    const char* end;    // vadend | tap | cap — how the CAPTURE ended (see _reportVadTurn)
+    uint8_t     tries;
+};
+static const uint8_t  VAD_Q         = 8;
+static const uint8_t  VAD_MAX_TRIES = 3;   // then give up on that row and COUNT it
+static VadTurnRec     sVadQ[VAD_Q];
+static volatile uint8_t  sVadHead    = 0;  // producer: the capture path
+static volatile uint8_t  sVadTail    = 0;  // consumer: the loop flusher
+static volatile uint16_t sVadDropped = 0;  // rows lost, for any reason — REPORTED, never silent
 
 void queueVadTurn(bool ok, uint32_t epMs, uint32_t durMs,
-                  uint32_t heapFree, uint32_t heapMax, int samples, const char* why) {
-    sVadOk = ok; sVadEpMs = epMs; sVadDurMs = durMs;
-    sVadHeapFree = heapFree; sVadHeapMax = heapMax; sVadSamples = samples;
-    sVadWhy = why ? why : "";
-    sVadPending = true;     // set LAST — the flusher reads the fields only after this
+                  uint32_t heapFree, uint32_t heapMax, int samples,
+                  const char* why, const char* end) {
+    const uint8_t h = sVadHead, nxt = (uint8_t)((h + 1) % VAD_Q);
+    if (nxt == sVadTail) { sVadDropped++; return; }  // full: count the loss, don't clobber
+    VadTurnRec& r = sVadQ[h];
+    r.ok = ok; r.epMs = epMs; r.durMs = durMs;
+    r.heapFree = heapFree; r.heapMax = heapMax; r.samples = samples;
+    r.why = why ? why : "";
+    r.end = end ? end : "";
+    r.tries = 0;
+    sVadHead = nxt;         // publish LAST — the flusher reads the slot only after this
 }
 
+// One row per tick — still off the voice path, still one TLS context at a time
+// (do NOT make this concurrent with TalkApp's; that is the mbedtls landmine).
 static void _flushVadTurn() {
-    if (!sVadPending || WiFi.status() != WL_CONNECTED) return;
-    sVadPending = false;
+    if (sVadTail == sVadHead || WiFi.status() != WL_CONNECTED) return;
+    VadTurnRec& r = sVadQ[sVadTail];
+
+    // Retire the row only when the server has actually TAKEN it. The old code
+    // cleared its pending flag before the POST, so a failed begin(), a dropped
+    // handshake or a non-2xx lost the turn with no trace — the other half of the
+    // missing rows. Failures retry, and a row that never lands is counted.
+    bool sent = false;
     WiFiClientSecure tls;
     tls.setInsecure();
     tls.setTimeout(6000);
     HTTPClient http;
-    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/vad/turn", true)) return;
-    http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-    http.addHeader("X-Ph3b3-Device", "stackchan");
-    http.addHeader("Content-Type", "application/json");
-    http.setTimeout(6000);
-    char body[224];
-    int n = snprintf(body, sizeof(body),
-        "{\"ok\":%s,\"ep_ms\":%lu,\"dur_ms\":%lu,\"heap_free\":%u,\"heap_max\":%u,"
-        "\"samples\":%d,\"why\":\"%s\",\"fw\":\"%s\"}",
-        sVadOk ? "true" : "false", (unsigned long)sVadEpMs, (unsigned long)sVadDurMs,
-        (unsigned)sVadHeapFree, (unsigned)sVadHeapMax, sVadSamples, sVadWhy, ARGUS_FW_HASH);
-    http.POST((uint8_t*)body, n);
-    http.end();
+    if (http.begin(tls, gSrvHost.c_str(), gSrvPort, "/vad/turn", true)) {
+        http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
+        http.addHeader("X-Ph3b3-Device", "stackchan");
+        http.addHeader("Content-Type", "application/json");
+        http.setTimeout(6000);
+        char body[320];
+        int n = snprintf(body, sizeof(body),
+            "{\"ok\":%s,\"ep_ms\":%lu,\"dur_ms\":%lu,\"heap_free\":%u,\"heap_max\":%u,"
+            "\"samples\":%d,\"why\":\"%s\",\"end\":\"%s\",\"dropped\":%u,\"fw\":\"%s\"}",
+            r.ok ? "true" : "false", (unsigned long)r.epMs, (unsigned long)r.durMs,
+            (unsigned)r.heapFree, (unsigned)r.heapMax, r.samples, r.why, r.end,
+            (unsigned)sVadDropped, ARGUS_FW_HASH);
+        if (n > 0 && n < (int)sizeof(body)) {       // truncation would post invalid JSON
+            const int code = http.POST((uint8_t*)body, n);
+            sent = (code >= 200 && code < 300);
+        }
+        http.end();
+    }
+
+    if (sent || ++r.tries >= VAD_MAX_TRIES) {
+        if (!sent) sVadDropped++;                   // gave up on this row — say so
+        sVadTail = (uint8_t)((sVadTail + 1) % VAD_Q);
+    }
 }
 
 // Probe /health and set the on-screen status word. One quick retry so a slow
