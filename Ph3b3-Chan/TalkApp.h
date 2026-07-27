@@ -665,7 +665,7 @@ private:
         _http.begin(_tls, gSrvHost.c_str(), gSrvPort, "/transcribe", true);
         _http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
         _http.addHeader("Content-Type", "application/json");
-        _http.addHeader("X-Ph3b3-Device", "stackchan");
+        _http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
         // Heap profile for THIS turn, on the socket we already hold. reply= is from
         // the PREVIOUS turn's playback (0 on the first turn), which is the number
         // that matters: it's the headroom a second TLS context would have to fit in.
@@ -990,7 +990,7 @@ private:
         _http.setTimeout(120000);
         _http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
         _http.addHeader("Content-Type", "application/json");
-        _http.addHeader("X-Ph3b3-Device", "stackchan");
+        _http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
         // Goodbye turn → tell Nyx so she judges the sign-off expression (server-driven
         // face reaction). She returns it in the manifest's "expression" field.
         if (_exitAfterTurn) _http.addHeader("X-Ph3b3-Farewell", "1");
@@ -1210,7 +1210,7 @@ private:
                 _http.setConnectTimeout(30000);
                 _http.setTimeout(60000);
                 _http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-                _http.addHeader("X-Ph3b3-Device", "stackchan");
+                _http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
                 int gc = _http.GET();
                 if (gc != HTTP_CODE_OK) {
                     Serial.printf("[chunk %d] GET code=%d — stopping\n", n, gc);

@@ -141,7 +141,7 @@ private:
         HTTPClient http;
         if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/vision/frame", true)) return false;
         http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-        http.addHeader("X-Ph3b3-Device", "stackchan");
+        http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
         http.addHeader("Content-Type", "image/jpeg");
         http.setTimeout(8000);
         int code = http.POST((uint8_t*)buf, len);

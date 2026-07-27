@@ -34,6 +34,25 @@
 // ── Ph3b3 auth — credentials live in gitignored secrets.h ────────────────────
 #include "secrets.h"
 
+// ── Which unit this build is ─────────────────────────────────────────────────
+// Sent as X-Ph3b3-Device on every call. The server keys device auth, the Argus
+// contract, capture filenames and Mnemosyne rows off this one name, so two units
+// must never ship the same one — they'd fight over dio_host and file each other's
+// conversations. Default keeps Dio exactly as she was; build a second unit with
+//   arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 \
+//     --build-property "compiler.cpp.extra_flags=-DSC_DEVICE_NAME=\"pan\"" Ph3b3-Chan
+#ifndef SC_DEVICE_NAME
+#define SC_DEVICE_NAME "stackchan"
+#endif
+
+// Her human name — setup AP SSID, portal page, and the on-screen setup card.
+// Separate from SC_DEVICE_NAME on purpose: that one is a wire identifier the
+// server matches on, this one is branding a person reads. Two units on the same
+// bench must not both advertise "Dio-Setup" or you cannot tell whose AP is whose.
+#ifndef SC_DEVICE_LABEL
+#define SC_DEVICE_LABEL "Dio"
+#endif
+
 #define SC_FACE_BGR   // CoreS3 ILI9342 is BGR; swap R↔B so violet renders violet, not cyan
 
 #include <WiFi.h>
@@ -132,9 +151,13 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // ── Argus fleet heartbeat ─────────────────────────────────────────────────────
 // Dio POSTs a tiny status JSON to Ph3b3's /argus/heartbeat every 60s, on the same
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
-// stackchan). ARGUS_FW_HASH identifies this build for the panel's drift check.
+// SC_DEVICE_NAME). ARGUS_FW_HASH identifies this build for the panel's drift
+// check — override it alongside SC_DEVICE_NAME so each unit's drift is tracked
+// against its own build, not the other one's.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
-#define ARGUS_FW_HASH       "dio-vadinst"     // VAD instrument: turn ring + retry, tap/cap separated
+#ifndef ARGUS_FW_HASH
+#define ARGUS_FW_HASH       "dio-dnd1"        // D&D app + 3-slot portal + build-time device identity
+#endif
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
 // Compile-time SC_PH3B3_* are the first-boot SEED only; runtime always reads NVS.
@@ -239,7 +262,7 @@ static int _healthCheck() {
     HTTPClient http;
     if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/health", true)) return -1000;
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-    http.addHeader("X-Ph3b3-Device", "stackchan");
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
     http.setTimeout(8000);
     int code = http.GET();
     http.end();
@@ -247,8 +270,8 @@ static int _healthCheck() {
 }
 
 // POST a tiny status JSON to /argus/heartbeat (fleet observability). Rides the
-// verified check-in path (Basic auth + X-Ph3b3-Device: stackchan — the server
-// IP-pins Dio via dio_host). Fire-and-forget: any failure is ignored so a flaky
+// verified check-in path (Basic auth + X-Ph3b3-Device: SC_DEVICE_NAME — the
+// server IP-pins Dio via dio_host). Fire-and-forget: any failure is ignored so a flaky
 // network never stalls the face. Payload stays well under 200 B.
 static void _sendArgusHeartbeat() {
     if (WiFi.status() != WL_CONNECTED) return;
@@ -258,7 +281,7 @@ static void _sendArgusHeartbeat() {
     HTTPClient http;
     if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/argus/heartbeat", true)) return;
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-    http.addHeader("X-Ph3b3-Device", "stackchan");
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
     http.addHeader("Content-Type", "application/json");
     http.setTimeout(6000);
     // Battery + charging (M5Unified PMIC). Unavailable → JSON null, never a guess.
@@ -341,7 +364,7 @@ static void _flushVadTurn() {
     HTTPClient http;
     if (http.begin(tls, gSrvHost.c_str(), gSrvPort, "/vad/turn", true)) {
         http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-        http.addHeader("X-Ph3b3-Device", "stackchan");
+        http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
         http.addHeader("Content-Type", "application/json");
         http.setTimeout(6000);
         char body[320];
@@ -444,6 +467,41 @@ static void _clearSlot(int i) {
     sPrefs.remove(PASS_KEYS[i]);
     sPrefs.end();
     Serial.printf("[wifi] slot %d cleared\n", i);
+}
+
+// Read one slot back. The portal prefills the SSID boxes so re-opening it to add
+// a fallback doesn't make you retype what's already saved, and so a blank
+// password box can mean "keep the saved one" for an unchanged SSID.
+static String _slotSsid(int i) {
+    if (i < 0 || i >= SC_MAX_NETS) return "";
+    sPrefs.begin(NVS_NS, true);
+    String s = sPrefs.getString(SSID_KEYS[i], "");
+    sPrefs.end();
+    return s;
+}
+
+static String _slotPass(int i) {
+    if (i < 0 || i >= SC_MAX_NETS) return "";
+    sPrefs.begin(NVS_NS, true);
+    String s = sPrefs.getString(PASS_KEYS[i], "");
+    sPrefs.end();
+    return s;
+}
+
+// Minimal attribute escaper. An SSID may legitimately contain ' or & — unescaped
+// it would break out of value='...' and mangle the rest of the form.
+static String _attr(const String& s) {
+    String o; o.reserve(s.length() + 8);
+    for (unsigned i = 0; i < s.length(); i++) {
+        char c = s[i];
+        if      (c == '&')  o += "&amp;";
+        else if (c == '\'') o += "&#39;";
+        else if (c == '"')  o += "&quot;";
+        else if (c == '<')  o += "&lt;";
+        else if (c == '>')  o += "&gt;";
+        else                o += c;
+    }
+    return o;
 }
 
 // Next filled slot at or after `from`, or -1 if the pass is out of candidates.
@@ -569,13 +627,13 @@ static uint16_t _pcol(uint8_t r, uint8_t g, uint8_t b) {
 
 
 static void _runPortal() {
-    Serial.println("[wifi] portal — Dio-Setup 192.168.4.1");
+    Serial.println("[wifi] portal — " SC_DEVICE_LABEL "-Setup 192.168.4.1");
     face.setState(Ph3b3Face::CONNECTING);
 
     WiFi.mode(WIFI_OFF);
     delay(200);
     WiFi.mode(WIFI_AP);
-    WiFi.softAP("Dio-Setup");
+    WiFi.softAP(SC_DEVICE_LABEL "-Setup");
     delay(200);
 
     DNSServer dns;
@@ -584,11 +642,14 @@ static void _runPortal() {
     WebServer server(80);
 
     server.on("/", HTTP_GET, [&]() {
+        // Prefill what's already saved so adding a fallback in the field doesn't
+        // mean retyping the networks that already work.
+        String net0 = _slotSsid(0), net1 = _slotSsid(1), net2 = _slotSsid(2);
         server.send(200, "text/html",
             "<!DOCTYPE html><html><head>"
             "<meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Dio Setup</title>"
+            "<title>" SC_DEVICE_LABEL " Setup</title>"
             "<style>"
             "body{font-family:sans-serif;background:#0a0318;color:#e0d4ff;"
                  "max-width:480px;margin:0 auto;padding:1rem}"
@@ -603,14 +664,26 @@ static void _runPortal() {
                    "font-weight:700;cursor:pointer}"
             "button:hover{background:#9333ea}"
             "</style></head><body>"
-            "<h1>Dio Setup</h1>"
-            "<p>Enter your WiFi credentials. "
-            "Additional networks sync from Ph3b3 after first connect.</p>"
+            "<h1>" SC_DEVICE_LABEL " Setup</h1>"
+            "<p>Up to three networks. She tries them top to bottom on every boot "
+            "and the first one that answers wins — so put home at the top and the "
+            "away network underneath. Leave a name blank to forget that slot.</p>"
             "<form method='POST' action='/save'>"
             "<label>WiFi Name (SSID)</label>"
-            "<input name='ssid' autocomplete='off' autofocus required>"
+            "<input name='ssid' autocomplete='off' autofocus required value='" + _attr(net0) + "'>"
             "<label>WiFi Password (network key)</label>"
-            "<input name='pass' type='password' required minlength='8'>"
+            "<input name='pass' type='password' minlength='8' placeholder='"
+              + String(net0.length() ? "(blank keeps saved password)" : "") + "'>"
+            "<label>Fallback network — name (optional)</label>"
+            "<input name='ssid1' autocomplete='off' value='" + _attr(net1) + "'>"
+            "<label>Fallback network — password</label>"
+            "<input name='pass1' type='password' minlength='8' placeholder='"
+              + String(net1.length() ? "(blank keeps saved password)" : "") + "'>"
+            "<label>Second fallback — name (optional)</label>"
+            "<input name='ssid2' autocomplete='off' value='" + _attr(net2) + "'>"
+            "<label>Second fallback — password</label>"
+            "<input name='pass2' type='password' minlength='8' placeholder='"
+              + String(net2.length() ? "(blank keeps saved password)" : "") + "'>"
             "<label>Ph3b3 host</label>"
             "<input name='host' value='" + gSrvHost + "'>"
             "<label>Ph3b3 port</label>"
@@ -670,23 +743,37 @@ static void _runPortal() {
     });
 
     server.on("/save", HTTP_POST, [&]() {
-        String ssid = server.arg("ssid"); ssid.trim();
-        String pass = server.arg("pass"); pass.trim();
         String host = server.arg("host"); host.trim();
         int    port = server.arg("port").toInt();
-        // Require BOTH SSID and key. A blank password saves an unjoinable network
-        // and reboots into it — the lockout. This mirrors the form's `required`,
-        // for any client that bypasses browser validation.
-        if (ssid.length() == 0 || pass.length() == 0) {
-            server.send(400, "text/plain",
-                ssid.length() == 0 ? "WiFi name (SSID) required"
-                                   : "WiFi password (network key) required");
+
+        static const char* SSID_ARGS[] = {"ssid", "ssid1", "ssid2"};
+        static const char* PASS_ARGS[] = {"pass", "pass1", "pass2"};
+        String ssid[SC_MAX_NETS], pass[SC_MAX_NETS];
+        bool   keep[SC_MAX_NETS] = {false};
+        for (int i = 0; i < SC_MAX_NETS; i++) {
+            ssid[i] = server.arg(SSID_ARGS[i]); ssid[i].trim();
+            pass[i] = server.arg(PASS_ARGS[i]); pass[i].trim();
+        }
+        // Slot 0 is the primary and stays mandatory; the fallbacks are optional.
+        if (ssid[0].length() == 0) {
+            server.send(400, "text/plain", "WiFi name (SSID) required");
             return;
         }
-        sPrefs.begin(NVS_NS, false);
-        sPrefs.putString(SSID_KEYS[0], ssid);
-        sPrefs.putString(PASS_KEYS[0], pass);
-        sPrefs.end();
+        // Validate EVERY slot before writing ANY, so a rejected fallback can't
+        // leave the primary half-saved. A blank password against a NEW network is
+        // the lockout (saves something unjoinable, then reboots into it) — refuse.
+        // A blank password against an UNCHANGED name means "keep the saved one".
+        for (int i = 0; i < SC_MAX_NETS; i++) {
+            if (ssid[i].length() == 0 || pass[i].length() > 0) continue;
+            if (_slotSsid(i) == ssid[i] && _slotPass(i).length() > 0) { keep[i] = true; continue; }
+            server.send(400, "text/plain",
+                "WiFi password (network key) required for " + ssid[i]);
+            return;
+        }
+        for (int i = 0; i < SC_MAX_NETS; i++) {
+            if (ssid[i].length() == 0) _clearSlot(i);        // blank name = forget it
+            else if (!keep[i])         _saveSlot(i, ssid[i], pass[i]);
+        }
         // Per-device Ph3b3 key — blank keeps the saved key (parallel to Wi-Fi pass).
         // NOTE: the setup AP is open, so this key (like the Wi-Fi password) crosses
         // it in the clear during the brief setup window — same exposure, local only.
@@ -700,7 +787,11 @@ static void _runPortal() {
             "<html><body style='font-family:sans-serif;background:#0a0318;"
             "color:#e0d4ff;text-align:center;padding:2rem'>"
             "<h2 style='color:#a855f7'>Saved!</h2>"
-            "<p>Rebooting Dio to join <b>" + ssid + "</b>...</p>"
+            "<p>Rebooting " SC_DEVICE_LABEL " to join <b>" + _attr(ssid[0]) + "</b>"
+            + (ssid[1].length() || ssid[2].length()
+                 ? ", falling back to <b>" + _attr(ssid[1].length() ? ssid[1] : ssid[2]) + "</b>"
+                 : String(""))
+            + "...</p>"
             "</body></html>"
         );
         delay(1000);
@@ -722,7 +813,7 @@ static void _runPortal() {
         d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
         d.drawString("On your phone, join WiFi:", cx, 56);
         d.setTextSize(2); d.setTextColor(_pcol(150, 240, 170), _pcol(8, 6, 20));
-        d.drawString("Dio-Setup", cx, 80);
+        d.drawString(SC_DEVICE_LABEL "-Setup", cx, 80);
         d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
         d.drawString("then open in a browser:", cx, 124);
         d.setTextSize(2); d.setTextColor(_pcol(150, 210, 255), _pcol(8, 6, 20));
@@ -1293,7 +1384,7 @@ void setup() {
             d.drawString("no answer from:", d.width() / 2, LY);
             d.drawString(tried.c_str(), d.width() / 2, LY + 14);
             d.setTextColor(TFT_WHITE, TFT_BLACK);
-            Serial.printf("[wifi] boot join failed (%s) — opening Dio-Setup portal\n",
+            Serial.printf("[wifi] boot join failed (%s) — opening " SC_DEVICE_LABEL "-Setup portal\n",
                           tried.c_str());
             delay(2500);
             _runPortal();
