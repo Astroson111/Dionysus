@@ -75,6 +75,7 @@
 #include "NetworkApp.h"
 #include "KaraokeApp.h"
 #include "GhostApp.h"
+#include "DndApp.h"
 #include "SettingsApp.h"
 #include "CamServer.h"
 
@@ -1106,6 +1107,7 @@ static TalkApp      talkApp;
 static NetworkApp   networkApp;
 static KaraokeApp   karaokeApp;
 static GhostApp     ghostApp;
+static DndApp       dndApp;
 static SettingsApp  settingsApp;
 
 // ── Servo constants ───────────────────────────────────────────────────────────
@@ -1407,6 +1409,7 @@ void setup() {
     appMgr.registerApp(&networkApp);  // 1
     appMgr.registerApp(&karaokeApp);  // 2
     // appMgr.registerApp(&ghostApp);    // 3 — UNREGISTERED: a stray top-left crescent-tap trapped her in Ghost (FOCUSED/frown) with no voice; Ghost is a Rung-3 stub, so drop it from the menu
+    appMgr.registerApp(&dndApp);      // 3 — D&D (character / dice / sheet)
     appMgr.registerApp(&settingsApp); // last — Settings (WiFi / Mic / Volume / LED)
 
     appMgr.begin(0);  // boot into Talk
