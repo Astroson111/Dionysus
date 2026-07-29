@@ -692,10 +692,15 @@ private:
             deserializeJson(doc, body);
             const char* t = doc["text"];
             if (t && *t) _heardText = String(t);
-            // Nyx routes vision intent server-side; "camera":"dio" means this
-            // utterance goes to HER own camera → run the native photo loop.
+            // Nyx routes vision intent server-side; the "camera" value names the
+            // unit whose OWN camera should run the native photo loop. Match this
+            // build's identity, not a hardcoded name — a second unit (Pan) must
+            // not key off Dio's. "dio" stays accepted as a legacy alias because
+            // the server still sends that literal to the default-named build, so
+            // an un-reflashed unit keeps working across the rollout.
             const char* cam = doc["camera"];
-            _visionTurn = (cam && strcmp(cam, "dio") == 0);
+            _visionTurn = (cam && (strcmp(cam, SC_DEVICE_NAME) == 0 ||
+                                   strcmp(cam, "dio") == 0));
         }
         _http.end();  // keeps _tls alive if server returned Connection: keep-alive
         Serial.printf("[talk] transcribe=%d heard='%s'\n", code, _heardText.c_str());
