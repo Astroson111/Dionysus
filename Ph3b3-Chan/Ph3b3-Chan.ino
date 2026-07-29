@@ -157,7 +157,7 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // against its own build, not the other one's.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
 #ifndef ARGUS_FW_HASH
-#define ARGUS_FW_HASH       "dio-dnd1"        // D&D app + 3-slot portal + build-time device identity
+#define ARGUS_FW_HASH       "dio-ghost1"      // + Ghost Hunting (ENV-III, three record modes, investigation sync)
 #endif
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
