@@ -43,17 +43,27 @@ static const int   SET_MIC_DEFAULT  = 1;
 static const int   SET_LED_DEFAULT  = 2;
 static const int   SET_LEDC_DEFAULT = 0;
 
+// Ghost Hunting holds the drawer slot Network used to occupy, so it is ON by
+// default — a permanent mode, not an opt-in. The toggle survives as a way to hide
+// it: it is a recording mode (the mic runs, and in Live Capture the camera too),
+// and switching it off removes the tile entirely rather than merely refusing to
+// record. That is also what keeps the old "stray corner tap stranded her in
+// Ghost" failure closed for anyone who wants it gone.
+static const bool  SET_GHOST_DEFAULT = true;
+
 // Runtime state — DEFINED in Ph3b3-Chan.ino.
 extern int   gVolIdx, gMicIdx, gLedIdx, gLedColorIdx;
 extern int   gSpeakerVolume;      // = SET_VOL_LEVELS[gVolIdx]
 extern int   gMicMagnification;   // = SET_MIC_LEVELS[gMicIdx]
 extern float gLedBrightness;      // = SET_LED_LEVELS[gLedIdx]
+extern bool  gGhostEnabled;       // Ghost Hunting visible in the drawer
 
 void settingsLoad();              // read indices from NVS "sc" + apply (call once at boot)
 void settingsSetVol(int idx);     // set + persist + apply
 void settingsSetMic(int idx);
 void settingsSetLed(int idx);
 void settingsSetLedColor(int idx);
+void settingsSetGhost(bool on);
 
 void   launchWifiPortal();        // captive Dio-Setup portal — phone at 192.168.4.1 (defined in .ino)
 void   launchWifiSlots();         // saved-network slot list + per-slot keyboard entry (defined in .ino)

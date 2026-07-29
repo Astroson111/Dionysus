@@ -132,8 +132,10 @@ private:
     // Left edge of panel in display coords
     int _panX() const { return (int)(-OVL_W + OVL_W * _progress); }
 
+    // Tiles list the VISIBLE apps only, so a mode switched off in Settings has
+    // no tile and therefore no way to be entered by accident.
     void _handlePanelTap(int tx, int ty) {
-        int n    = appMgr.count();
+        int n    = appMgr.visibleCount();
         int ovlH = OVL_PAD * 2 + n * TILE_H;
         int px   = _panX();  // ≈0 when panel is fully open
 
@@ -141,7 +143,8 @@ private:
             for (int i = 0; i < n; i++) {
                 int tileY = OVL_PAD + i * TILE_H;
                 if (ty >= tileY && ty < tileY + TILE_H) {
-                    appMgr.switchTo(i);
+                    int idx = appMgr.visibleIndex(i);
+                    if (idx >= 0) appMgr.switchTo(idx);
                     _open = false;
                     return;
                 }
@@ -153,7 +156,7 @@ private:
 
     void _drawPanel() {
         auto& d  = M5StackChan.Display();
-        int n    = appMgr.count();
+        int n    = appMgr.visibleCount();
         int ovlH = OVL_PAD * 2 + n * TILE_H;
         int px   = _panX();
 
@@ -162,7 +165,8 @@ private:
 
         for (int i = 0; i < n; i++) {
             int tileY = OVL_PAD + i * TILE_H;
-            bool sel  = (i == appMgr.activeIndex());
+            int idx   = appMgr.visibleIndex(i);
+            bool sel  = (idx == appMgr.activeIndex());
             if (sel) {
                 d.fillRoundRect(px + OVL_PAD, tileY + 4, OVL_W - OVL_PAD * 2, TILE_H - 8,
                                 6, _col(22, 10, 55));
@@ -172,7 +176,7 @@ private:
             d.setTextDatum(middle_center);
             d.setTextSize(sel ? 2 : 1);
             d.setTextColor(sel ? _col(210, 170, 255) : _col(110, 95, 145), _col(10, 7, 25));
-            const char* nm = appMgr.app(i) ? appMgr.app(i)->name() : "";
+            const char* nm = appMgr.app(idx) ? appMgr.app(idx)->name() : "";
             d.drawString(nm, px + OVL_W / 2, tileY + TILE_H / 2);
         }
     }

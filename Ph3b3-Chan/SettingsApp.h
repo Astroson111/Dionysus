@@ -78,9 +78,11 @@ private:
 
     static const int TITLE_Y = 14;   // "Settings"
     static const int HINT_Y  = 34;   // swipe hint
-    static const int ROW_Y0  = 52;
-    static const int ROW_H   = 34;
-    static const int N_ROWS  = 5;    // 0 WiFi, 1 Mic, 2 Volume, 3 LED, 4 Color
+    // Six rows at 30 px start at 48 and end at 228 — the last row has to clear
+    // the 240 px panel, so adding a row means shrinking ROW_H, not extending down.
+    static const int ROW_Y0  = 48;
+    static const int ROW_H   = 30;
+    static const int N_ROWS  = 6;    // 0 WiFi, 1 Mic, 2 Volume, 3 LED, 4 Color, 5 Ghost Hunt
     static const int SWIPE_EXIT = 70;
 
     // BGR-correct color565 (named _col; picolibc defines _C as a macro).
@@ -121,6 +123,7 @@ private:
             case 2: settingsSetVol((gVolIdx + 1) % 3);        break;
             case 3: settingsSetLed((gLedIdx + 1) % 3); _brightnessPreview(); break;
             case 4: settingsSetLedColor((gLedColorIdx + 1) % SET_LEDC_N); _colorPreview(); break;
+            case 5: settingsSetGhost(!gGhostEnabled);         break;  // gates the whole Ghost Hunting mode
         }
         _dirty = true;   // value changed → redraw the panel
     }
@@ -164,5 +167,6 @@ private:
         _drawRow(2, "Volume",     SET_VOL_NAMES[gVolIdx],    false);
         _drawRow(3, "LED",        SET_LED_NAMES[gLedIdx],    false);
         _drawRow(4, "Color",      SET_LEDC_NAMES[gLedColorIdx], false);
+        _drawRow(5, "Ghost Hunt", gGhostEnabled ? "On" : "Off", true);
     }
 };

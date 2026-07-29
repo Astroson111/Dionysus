@@ -13,6 +13,7 @@
 #include <WebServer.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <SD.h>
 #include "esp_camera.h"
 #include "img_converters.h"
 
@@ -108,6 +109,50 @@ public:
         if (!posted) g_faceOwnedByCamera = false; // failed → release, let the error show
         Serial.printf("[cam] captureDisplayPush posted=%d\n", (int)posted);
         return posted;
+    }
+
+    // ── Ghost Hunting photo (SD-primary, no network) ──────────────────────────
+    // Capture ONE frame, draw it to the LCD as tap feedback, and write the JPEG
+    // to `path` on an ALREADY-MOUNTED SD card. Deliberately does NOT post: an
+    // investigation is recorded offline and synced later, so a photo must not
+    // depend on WiFi being up. Ordering mirrors captureDisplayPush() — capture
+    // and draw first, write after — and g_faceOwnedByCamera is ALWAYS cleared.
+    // Returns the bytes written, 0 on any failure.
+    size_t captureToSd(const char* path) {
+        if (!_camOk) return 0;
+        g_faceOwnedByCamera = true;
+        size_t written = 0;
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (fb) {
+            if (fb->format == PIXFORMAT_RGB565) {
+                M5.Display.startWrite();
+                bool prevSwap = M5.Display.getSwapBytes();
+                M5.Display.setSwapBytes(false);   // native LE buffer — see captureDisplayPush
+                M5.Display.pushImage(0, 0, fb->width, fb->height, (uint16_t*)fb->buf);
+                M5.Display.setSwapBytes(prevSwap);
+                M5.Display.endWrite();
+            }
+            uint8_t* jpg = nullptr; size_t jlen = 0;
+            if (frame2jpg(fb, 80, &jpg, &jlen)) {
+                File f = SD.open(path, FILE_WRITE);
+                if (f) {
+                    written = f.write(jpg, jlen);
+                    f.flush();
+                    f.close();
+                    if (written != jlen) {   // short write = card full or yanked
+                        SD.remove(path);     // a truncated JPEG is not evidence
+                        written = 0;
+                    }
+                } else {
+                    Serial.printf("[cam] SD open failed: %s\n", path);
+                }
+                free(jpg);
+            }
+            esp_camera_fb_return(fb);
+        }
+        g_faceOwnedByCamera = false;
+        Serial.printf("[cam] captureToSd %s → %u bytes\n", path, (unsigned)written);
+        return written;
     }
 
 private:

@@ -21,6 +21,9 @@ by Ph3b3) · Dio (this repo). All local, all clients of the same server.
 - **M5Stack CoreS3** (ESP32-S3, 320×240 display, built-in PDM mic + I2S speaker)
 - Stack-Chan servo base (X/Y neck) via the M5StackChan BSP
 - Optional: Si12T head-pat touch sensor (I2C `0x68`), SD card for karaoke tracks
+- Optional: **M5Stack ENV-III** (SHT30 + QMP6988) on **Grove Port A** — temp / humidity /
+  pressure for [Ghost Hunting](#ghost-hunting--recording-a-room). No extra library needed;
+  absent hardware just records the session without it.
 
 ## Repo layout
 ```
@@ -32,8 +35,9 @@ Ph3b3-Chan/          the Arduino sketch (open this folder in the IDE)
   TalkApp.h          voice pipeline: tap→record→/transcribe→/chat/stream→play
   VadStream.h        core-0 mic streamer → /vad/stream; the endpoint that ends a turn
   KaraokeApp.h       SD-card karaoke
-  NetworkApp.h       "Network" scan-intent stub (NOT WiFi config — see Settings)
-  GhostApp.h         "ghost hunting" mode (unregistered by default)
+  NetworkApp.h       "Network" scan-intent stub (unregistered — Ghost Hunting took its slot)
+  GhostApp.h         Ghost Hunting: room / EVP / live capture + sync
+  EnvIII.h           ENV-III driver (SHT30 + QMP6988) over M5.Ex_I2C, no extra library
   SettingsApp.h      Settings screen (WiFi / Mic / Volume / LED / Color)
   SettingsStore.h    settings presets + NVS persistence (namespace "sc")
   TouchKeyboard.h    on-screen touch QWERTY (device-native WiFi entry)
@@ -44,7 +48,10 @@ docs/                audit + hardware contracts
 
 ## Controls & Settings
 - **Mode drawer** — tap/swipe the **crescent tab** (top-left corner); swipe *right* to slide
-  it open, then tap a mode: **Talk · Network · Karaoke · Settings**.
+  it open, then tap a mode: **Talk · Ghost Hunting · Karaoke · D&D · Settings**.
+  (Ghost Hunting holds the slot the old **Network** stub used to occupy — that stub only
+  set the face to CONNECTING and never routed anything, so it's unregistered. `NetworkApp.h`
+  stays in the tree for the server-side scan-intent rung it was a placeholder for.)
 - **Head-pat** — pet the Si12T sensor on her head and the LED ring glows **pink**, brighter the
   harder you pet (respects the LED brightness setting below). A pat also counts as activity, so
   petting her keeps her awake instead of dropping to dormant mid-cuddle.
@@ -57,6 +64,7 @@ docs/                audit + hardware contracts
   | **Volume** | Low / **Medium** / High | Speaker output 40 / 70 / 100%. |
   | **LED** | Off / Dim / **Full** | Brightness of the status/pet ring. Off = dark (status logic still runs). |
   | **Color** | Purple … White (9) | Color of the *listening* ring. Default Purple; pet stays pink. |
+  | **Ghost Hunt** | **On** / Off | Shows or hides the Ghost Hunting mode in the drawer. On by default (it holds Network's old slot); switch it off to remove the tile entirely — it's a recording mode, mic always and camera in Live Capture. |
 
   On boot — and again after any drop — she walks the filled WiFi slots **top to bottom**, ~8s
   each, and keeps the first that answers. Empty slots are skipped, so slot 3 can be the only one
@@ -85,11 +93,34 @@ ffmpeg -i "your song.mp3" -map 0:a:0 -c:a pcm_s16le -ar 44100 -ac 2 \
 The card must be **FAT32** — the ESP32 SD library cannot mount exFAT (a big card formatted
 on Windows is usually exFAT; reformat it FAT32).
 
+## Ghost Hunting — recording a room
+Second tile in the drawer. Needs an SD card, and an
+**ENV-III** on Grove Port A for the environmental log (without one she still records,
+and says so). Full contract: **[docs/dio_ghost_hunting.md](docs/dio_ghost_hunting.md)**.
+
+Three ways to record, sharing one session format:
+
+| Mode | Records |
+|---|---|
+| **Record Room** | ENV telemetry only, every 5 s. No mic, no camera — a baseline of what the room does when nothing is asking it anything. |
+| **EVP Recorder** | 10-second WAV chunks (mono 16-bit, 16 kHz), each tagged with the ENV reading taken beside it. Camera stays off. |
+| **Live Capture** | The same audio, plus **tap anywhere to photograph**. Every chunk and every photo carries an ENV snapshot and a timestamp. |
+
+The bottom strip is **STOP** in all three. Everything lands on the card under
+`/investigations/<session_id>/` as it happens — `audio/`, `photos/`, and an
+**append-only** `manifest.ndjson` that is flushed after every line, so a session
+that dies on a flat battery still yields everything written before the cut.
+
+Recording never touches the network. **Sync to Nyx** (the fourth tile) uploads any
+session not yet marked `.synced`, and Ph3b3 assembles
+`~/Desktop/investigations/<session_id>/` with `photos/`, `audio/` and a full
+`manifest.json`. Re-syncing is safe.
+
 ## Build & flash
 Use **arduino-cli** (or the Arduino IDE). **Never PlatformIO** — `pio run` builds the wrong
-~1.0 MB binary from an orphaned prototype and bricks the device. A correct build is **~1.49 MB**
-(it was ~1.39 MB before the three-slot WiFi work; the ~1.0 MB wrong-target signature is what
-matters).
+~1.0 MB binary from an orphaned prototype and bricks the device. A correct build is **~1.53 MB**
+(it was ~1.39 MB before the three-slot WiFi work and ~1.51 MB before Ghost Hunting; the ~1.0 MB
+wrong-target signature is what matters).
 
 ```bash
 # one-time: copy and fill in your WiFi + Ph3b3-server creds

@@ -198,6 +198,7 @@ int   gLedColorIdx      = SET_LEDC_DEFAULT;
 int   gSpeakerVolume    = SET_VOL_LEVELS[SET_VOL_DEFAULT];
 int   gMicMagnification = SET_MIC_LEVELS[SET_MIC_DEFAULT];
 float gLedBrightness    = SET_LED_LEVELS[SET_LED_DEFAULT];
+bool  gGhostEnabled     = SET_GHOST_DEFAULT;   // Ghost Hunting visible in the drawer
 
 // Last head-pat time — stamped in _cueLeds() (LED path, already reads pet), read
 // by TalkApp's dead-air exit so petting counts as activity. Timestamp only; it
@@ -214,6 +215,10 @@ CamServer camServer;
 // function. Declared `extern bool camVisionCapture();` in TalkApp.h.
 bool camVisionCapture() { return camServer.captureDisplayPush(); }
 
+// Same bridge for Ghost Hunting's Live Capture photos. GhostApp.h is included
+// before CamServer.h too. Declared `extern size_t camCaptureToSd(const char*);`.
+size_t camCaptureToSd(const char* path) { return camServer.captureToSd(path); }
+
 static void _settingsApply() {
     gSpeakerVolume    = SET_VOL_LEVELS[gVolIdx];
     gMicMagnification = SET_MIC_LEVELS[gMicIdx];
@@ -226,11 +231,12 @@ void settingsLoad() {
     gMicIdx      = constrain((int)sPrefs.getInt("mic",  SET_MIC_DEFAULT),  0, 2);
     gLedIdx      = constrain((int)sPrefs.getInt("led",  SET_LED_DEFAULT),  0, 2);
     gLedColorIdx = constrain((int)sPrefs.getInt("ledc", SET_LEDC_DEFAULT), 0, SET_LEDC_N - 1);
+    gGhostEnabled = sPrefs.getBool("ghost", SET_GHOST_DEFAULT);
     sPrefs.end();
     _settingsApply();
-    Serial.printf("[settings] vol=%s mic=%s led=%s color=%s\n",
+    Serial.printf("[settings] vol=%s mic=%s led=%s color=%s ghost=%s\n",
                   SET_VOL_NAMES[gVolIdx], SET_MIC_NAMES[gMicIdx], SET_LED_NAMES[gLedIdx],
-                  SET_LEDC_NAMES[gLedColorIdx]);
+                  SET_LEDC_NAMES[gLedColorIdx], gGhostEnabled ? "on" : "off");
 }
 
 void settingsSetVol(int idx) {
@@ -252,6 +258,13 @@ void settingsSetLed(int idx) {
 void settingsSetLedColor(int idx) {
     gLedColorIdx = constrain(idx, 0, SET_LEDC_N - 1);
     sPrefs.begin(NVS_NS, false); sPrefs.putInt("ledc", gLedColorIdx); sPrefs.end();
+}
+// Toggling this only adds/removes the drawer tile — GhostApp stays registered, so
+// app indices (and anything that remembers one) are unaffected either way.
+void settingsSetGhost(bool on) {
+    gGhostEnabled = on;
+    sPrefs.begin(NVS_NS, false); sPrefs.putBool("ghost", gGhostEnabled); sPrefs.end();
+    Serial.printf("[settings] ghost hunting %s\n", on ? "enabled" : "disabled");
 }
 
 // GET /health against the runtime record. Returns the HTTP code, or a negative
@@ -1406,11 +1419,14 @@ void setup() {
     vadStream.begin();   // start the core-0 VAD streaming task (idle until a recording arms it)
 
     appMgr.registerApp(&talkApp);     // 0
-    appMgr.registerApp(&networkApp);  // 1
+    // 1 — Ghost Hunting takes the drawer slot that used to hold Network. NetworkApp
+    // was a no-op stub (it only set the face to CONNECTING; the scan intent it was
+    // meant to route was never wired), so the tap is better spent on a mode that
+    // records something. Its header stays in the tree for that future rung.
+    appMgr.registerApp(&ghostApp);    // 1 — Ghost Hunting (hideable; see SettingsStore)
     appMgr.registerApp(&karaokeApp);  // 2
-    // appMgr.registerApp(&ghostApp);    // 3 — UNREGISTERED: a stray top-left crescent-tap trapped her in Ghost (FOCUSED/frown) with no voice; Ghost is a Rung-3 stub, so drop it from the menu
     appMgr.registerApp(&dndApp);      // 3 — D&D (character / dice / sheet)
-    appMgr.registerApp(&settingsApp); // last — Settings (WiFi / Mic / Volume / LED)
+    appMgr.registerApp(&settingsApp); // last — Settings (WiFi / Mic / Volume / LED / Ghost)
 
     appMgr.begin(0);  // boot into Talk
     Serial.println("[rung4] setup done");

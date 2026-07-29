@@ -15,4 +15,8 @@ public:
     // Full-screen apps (own the whole display) return true → loop() skips face.update()
     // so the app's own draw() isn't overwritten every frame (no flicker).
     virtual bool ownsScreen() const { return false; }
+    // Feature-gated apps return true while switched off → the crescent drawer and
+    // the tile menu skip them entirely, so they can't be reached by a stray tap.
+    // The app stays REGISTERED (indices are stable); it is only unreachable.
+    virtual bool hidden() const { return false; }
 };
