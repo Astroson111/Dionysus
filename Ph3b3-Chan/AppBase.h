@@ -19,4 +19,9 @@ public:
     // the tile menu skip them entirely, so they can't be reached by a stray tap.
     // The app stays REGISTERED (indices are stable); it is only unreachable.
     virtual bool hidden() const { return false; }
+    // True while the app must not have sound played over it. Two reasons, both
+    // real: the speaker shares BCK/WS with the mic, so starting it mid-capture
+    // corrupts the recording; and a pet noise during an EVP session would be
+    // recorded AS evidence, which is worse than losing the noise.
+    virtual bool wantsQuiet() const { return false; }
 };

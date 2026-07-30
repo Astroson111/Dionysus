@@ -25,6 +25,12 @@ static const uint32_t ENV_I2C_FREQ     = 100000; // 100 kHz — long Grove leads
 
 // One environmental sample. `valid` is per-chip: a dead QMP6988 still leaves
 // usable temp/humidity behind, and the manifest records exactly what was read.
+// Sensors speak Celsius; the operator reads Fahrenheit. Convert at the edges —
+// on screen and as an extra manifest field — and keep °C as the stored truth, so
+// the recorded format keeps one canonical unit and never has to be guessed at.
+static inline float envToF(float c)     { return c * 9.0f / 5.0f + 32.0f; }
+static inline float envToInHg(float pa) { return pa * 0.00029530f; }
+
 struct EnvSample {
     bool        tempValid  = false;
     bool        presValid  = false;
@@ -43,7 +49,26 @@ public:
     // between sessions works without a reboot.
     bool begin() {
         _bus = &M5.Ex_I2C;
-        if (!_bus->isEnabled()) _bus->begin();
+        // ALWAYS begin(). Do NOT guard this on isEnabled().
+        //
+        // isEnabled() reports `_port_num >= 0` — that a port NUMBER was assigned,
+        // not that the driver is running. On CoreS3 the internal and external
+        // buses land on different ports, so M5Unified's _setup_i2c() takes the
+        // Ex_I2C.setPort() branch, which records the pins and returns; only
+        // begin() calls m5gfx::i2c::init(). Guarding on isEnabled() therefore
+        // skipped initialisation entirely and every probe failed on a bus that
+        // was never brought up — indistinguishable from a missing sensor.
+        // begin() is idempotent, so calling it every entry is free.
+        _bus->begin();
+
+        // Re-assert 5V on the Grove port before probing. M5.begin() already
+        // tries this (cfg.output_power defaults true), but on CoreS3 that call
+        // carries a cancel clause: running on USB with no battery state, the bus
+        // rail is silently left OFF. A unit with no power answers exactly like a
+        // unit that isn't plugged in, so make the attempt here where the failure
+        // would otherwise be blamed on the sensor.
+        M5.Power.setExtOutput(true);
+        delay(120);   // SHT30 needs ~1.5ms after power-on; the regulator is slower
 
         _sht30Ok = _bus->scanID(ENV_SHT30_ADDR, ENV_I2C_FREQ);
 
@@ -67,6 +92,43 @@ public:
     }
 
     bool present() const { return _sht30Ok || _qmpOk; }
+
+    // ── On-screen diagnostic ────────────────────────────────────────────────
+    // Dio's USB serial is dead (documented: "the screen is the instrument"), so
+    // the Serial.printf above is invisible on the actual device. This walks the
+    // external bus and returns a line short enough for the footer, because the
+    // three failure modes are indistinguishable from "absent" alone:
+    //
+    //   "port A: nothing"        → no power, or nothing plugged into Port A
+    //   "port A: 0x44 0x70"      → the ENV-III is there and answering
+    //   "port A: 0x38"           → something else is on the port; wrong unit
+    //
+    // Scanning is only done on demand, never during a session — it walks 112
+    // addresses and each miss costs a bus timeout.
+    String scanReport() {
+        if (!_bus) _bus = &M5.Ex_I2C;
+        _bus->begin();   // unconditional, for the reason spelled out in begin()
+        M5.Power.setExtOutput(true);
+        delay(120);
+
+        bool found[128] = {false};
+        _bus->scanID(found, ENV_I2C_FREQ);
+
+        String out = "port A: ";
+        int n = 0;
+        for (int addr = 8; addr < 0x78; addr++) {
+            if (!found[addr]) continue;
+            if (n < 5) {
+                char hex[8];
+                snprintf(hex, sizeof(hex), "0x%02X ", addr);
+                out += hex;
+            }
+            n++;
+        }
+        if (n == 0)      out += "nothing (check power + Port A)";
+        else if (n > 5)  out += "+" + String(n - 5) + " more";
+        return out;
+    }
 
     // Blocking, ~20 ms worst case (SHT30 high-repeatability conversion). Called
     // from the poll tick, never from an audio drain loop.

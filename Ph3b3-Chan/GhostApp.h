@@ -72,6 +72,9 @@ public:
     // with no voice (the reason this app was unregistered in the first place).
     bool hidden() const override { return !gGhostEnabled; }
     bool ownsScreen() const override { return true; }
+    // Silent only while the mic is actually capturing. Record Room takes no audio,
+    // so a pet may still be heard there.
+    bool wantsQuiet() const override { return _state == RUNNING && _micOn; }
     const char* name() const override { return "Ghost Hunting"; }
 
     void init() override {
@@ -81,6 +84,9 @@ public:
         _sdOk     = SD.begin(4, SPI, 20000000);
         if (!_sdOk) Serial.println("[ghost] no SD card — recording unavailable");
         _envOk = _env.begin();
+        // No sensor: run the bus scan once, now, so the footer can say WHY.
+        // Serial is dead on this unit, so an invisible log is no diagnostic.
+        _envScan = _envOk ? String() : _env.scanReport();
         face.setState(Ph3b3Face::FOCUSED);
         _dirty = true;
     }
@@ -92,6 +98,12 @@ public:
     }
 
     void update() override {
+        // Repaint once after the crescent drawer closes over us. Without this the
+        // panel's pixels stay on screen with nothing scheduled to overwrite them,
+        // and the mode looks frozen — the drawer was a one-way door.
+        if (_prevOverlay && !g_overlayOpen) _dirty = true;
+        _prevOverlay = g_overlayOpen;
+
         _handleTouch();
 
         switch (_state) {
@@ -102,6 +114,7 @@ public:
     }
 
     void draw() override {
+        if (g_overlayOpen) return;   // the drawer is on top; don't fight it
         if (!_dirty) return;
         _dirty = false;
         switch (_state) {
@@ -134,15 +147,20 @@ private:
         return (m >= 0 && m < MODE_N) ? blurbs[m] : "";
     }
 
-    GState _state    = CHOOSING;
-    int    _sel      = 0;
-    int    _mode     = MODE_ROOM;
-    bool   _wasTouch = false;
+    static const int GH_SWIPE_EXIT = 70;   // same threshold Settings uses
+
+    GState  _state   = CHOOSING;
+    int     _sel     = 0;
+    int     _mode    = MODE_ROOM;
+    bool    _wasTouch = false;
+    int16_t _downX = 0, _downY = 0, _lastX = 0, _lastY = 0;
     bool   _dirty    = true;
+    bool   _prevOverlay = false;   // drawer visibility last frame, for the repaint
     bool   _sdOk     = false;
 
     EnvIII _env;
     bool   _envOk = false;
+    String _envScan;      // bus scan result, shown when the unit didn't answer
 
     // ── Session ─────────────────────────────────────────────────────────────
     File     _log;
@@ -186,6 +204,7 @@ private:
 
     // ── Sync ────────────────────────────────────────────────────────────────
     std::vector<String> _pending;
+    bool     _syncAbort   = false;
     int      _syncIdx     = 0;
     int      _syncOk      = 0;
     int      _syncFail    = 0;
@@ -194,6 +213,10 @@ private:
     // ─────────────────────────────────────────────────────────────────────────
     // Touch
 
+    // Touch is classified on RELEASE, not on press, so a swipe can be told from a
+    // tap. This mirrors SettingsApp and DndApp exactly — right-to-left goes back
+    // a level, and out from the root — so there is one exit gesture to learn on
+    // this device rather than one per mode.
     void _handleTouch() {
         if (g_overlayOpen) {           // drawer is open — it owns the screen
             int16_t x, y;
@@ -202,11 +225,40 @@ private:
         }
         int16_t tx = 0, ty = 0;
         bool touching = M5StackChan.Display().getTouch(&tx, &ty);
-        bool tapped = touching && !_wasTouch && !(tx < 60 && ty < 60);  // reserve crescent
-        _wasTouch = touching;
-        if (!tapped) return;
 
+        if (touching) {
+            if (!_wasTouch) { _wasTouch = true; _downX = tx; _downY = ty; }
+            _lastX = tx; _lastY = ty;      // track for release classification
+            return;
+        }
+        if (!_wasTouch) return;
+        _wasTouch = false;
+
+        int dx = _lastX - _downX, dy = _lastY - _downY;
+        if (dx < -GH_SWIPE_EXIT && abs(dy) < 55) { _swipeBack(); return; }
+        if (abs(dx) > 14 || abs(dy) > 14) return;      // a drag, not a tap
+        if (_downX < 60 && _downY < 60) return;        // reserve the crescent tab
+        _onTap(_downX, _downY);
+    }
+
+    // Back a level from anywhere, including mid-recording. A swipe out of a live
+    // session ends it the same way STOP does — session_end written, buffers
+    // flushed, file closed — because an exit gesture must never be the one path
+    // that loses the tail of a recording.
+    void _swipeBack() {
+        switch (_state) {
+            case RUNNING:  _stopSession("swiped out");                break;
+            case SYNCING:  _syncAbort = true;                         break;
+            case CHOOSING: appMgr.switchTo(0);                        break;  // root → her face
+        }
+    }
+
+    void _onTap(int16_t tx, int16_t ty) {
         int H = M5StackChan.Display().height();
+
+        // Checked before anything else, so it works even in Live Capture where
+        // a tap anywhere else takes a photo.
+        if (_hitsBack(tx, ty)) { _swipeBack(); return; }
 
         if (_state == CHOOSING) {
             if (ty < H / 4)          { _sel = (_sel > 0) ? _sel - 1 : MODE_N - 1; _dirty = true; }
@@ -348,14 +400,17 @@ private:
     // was when it got attached to a capture — an ENV snapshot bolted onto a
     // photo is only as good as its age, so the age travels with it.
     void _envJson(char* out, size_t n, const EnvSample& s, uint32_t ageMs) {
-        char t[40] = "null", h[40] = "null", p[40] = "null";
-        if (s.tempValid) snprintf(t, sizeof(t), "%.2f", s.tempC);
-        if (s.humValid()) snprintf(h, sizeof(h), "%.2f", s.humidity);
-        if (s.presValid) snprintf(p, sizeof(p), "%.1f", s.pressPa);
+        char t[40] = "null", f[40] = "null", h[40] = "null", p[40] = "null";
+        if (s.tempValid)  { snprintf(t, sizeof(t), "%.2f", s.tempC);
+                            snprintf(f, sizeof(f), "%.2f", envToF(s.tempC)); }
+        if (s.humValid())   snprintf(h, sizeof(h), "%.2f", s.humidity);
+        if (s.presValid)    snprintf(p, sizeof(p), "%.1f", s.pressPa);
+        // temp_c stays canonical; temp_f is derived, so a reader never has to
+        // work out which unit a bare "temp" was in.
         snprintf(out, n,
-                 "\"temp_c\":%s,\"humidity_pct\":%s,\"pressure_pa\":%s,"
+                 "\"temp_c\":%s,\"temp_f\":%s,\"humidity_pct\":%s,\"pressure_pa\":%s,"
                  "\"temp_source\":\"%s\",\"env_age_ms\":%lu",
-                 t, h, p, s.tempValid ? s.tempSource : "none", (unsigned long)ageMs);
+                 t, f, h, p, s.tempValid ? s.tempSource : "none", (unsigned long)ageMs);
     }
 
     uint32_t _envAge() const {
@@ -645,6 +700,7 @@ private:
     void _startSync() {
         _pending.clear();
         _syncIdx = _syncOk = _syncFail = 0;
+        _syncAbort = false;
         _syncNote = "";
 
         if (!_sdOk) _sdOk = SD.begin(4, SPI, 20000000);
@@ -678,6 +734,16 @@ private:
     // One session per update() — the screen stays responsive between them and a
     // stall on one session can't wedge the whole loop.
     void _tickSync() {
+        // Abort takes effect between sessions, never mid-upload: a half-sent
+        // bundle would leave a partial file on Nyx, and finishing the one in
+        // flight costs a second or two.
+        if (_syncAbort) {
+            _syncAbort = false;
+            _syncNote  = String(_syncOk) + " synced, stopped";
+            _state     = CHOOSING;
+            _dirty     = true;
+            return;
+        }
         if (_syncIdx >= (int)_pending.size()) {
             _syncNote = String(_syncOk) + " synced";
             if (_syncFail) _syncNote += ", " + String(_syncFail) + " failed";
@@ -766,9 +832,31 @@ private:
         return M5StackChan.Display().color565(r, g, b);
     }
 
+    // Back-button hit zone, top-right. Deliberately large and in the same place
+    // on every screen — a way out you have to remember is not a way out.
+    static const int BACK_X = 252, BACK_Y = 2, BACK_W = 66, BACK_H = 30;
+    static bool _hitsBack(int x, int y) {
+        return x >= BACK_X && x < BACK_X + BACK_W && y >= BACK_Y && y < BACK_Y + BACK_H;
+    }
+
     void _header(const char* title) {
         auto& d = M5StackChan.Display();
         d.fillScreen(TFT_BLACK);
+
+        // Crescent tab — this app owns the screen, so loop() skips the face push
+        // and nothing else ever draws it. Without this the drawer handle is
+        // invisible and the mode looks like it has no exit at all.
+        d.fillSmoothCircle(22, 22, 14, _c(200, 100, 255));
+        d.fillSmoothCircle(30, 20, 14, TFT_BLACK);
+
+        // Explicit back button, because a swipe is not discoverable.
+        d.fillRoundRect(BACK_X, BACK_Y, BACK_W, BACK_H, 5, _c(28, 14, 60));
+        d.drawRoundRect(BACK_X, BACK_Y, BACK_W, BACK_H, 5, _c(120, 70, 230));
+        d.setTextDatum(middle_center);
+        d.setTextSize(1);
+        d.setTextColor(_c(210, 170, 255), _c(28, 14, 60));
+        d.drawString("< back", BACK_X + BACK_W / 2, BACK_Y + BACK_H / 2);
+
         d.setTextDatum(top_center);
         d.setTextSize(1);
         d.setTextColor(_c(120, 60, 200), TFT_BLACK);
@@ -783,7 +871,7 @@ private:
 
         d.setTextDatum(top_center);
         d.setTextColor(_c(70, 70, 110), TFT_BLACK);
-        d.drawString("^ scroll ^", W / 2, 24);
+        d.drawString("^ scroll ^   < swipe to exit", W / 2, 24);
 
         int startY = 44, tileH = 34;
         for (int i = 0; i < MODE_N; i++) {
@@ -804,8 +892,11 @@ private:
         d.setTextColor(_c(90, 90, 130), TFT_BLACK);
         d.drawString(_modeBlurb(_sel), W / 2, H - 26);
 
+        // When the ENV-III is missing, the footer carries the bus scan instead of
+        // a bare "not detected" — the scan is the difference between a diagnosis
+        // and a shrug.
         String foot = _syncNote.length() ? _syncNote
-                    : (_sdOk ? (_envOk ? "tap centre to start" : "ENV-III not detected")
+                    : (_sdOk ? (_envOk ? "tap centre to start" : _envScan)
                              : "no SD card");
         d.setTextColor(_syncNote.length() ? _c(90, 160, 120)
                                           : (_sdOk && _envOk ? _c(80, 100, 80) : _c(170, 90, 70)),
@@ -844,9 +935,9 @@ private:
         // Latest ENV, shown only as a liveness cue — the log is the record.
         if (_lastEnv.any()) {
             char t[16] = "--", h[16] = "--", p[16] = "--";
-            if (_lastEnv.tempValid) snprintf(t, sizeof(t), "%.1fC", _lastEnv.tempC);
+            if (_lastEnv.tempValid) snprintf(t, sizeof(t), "%.1fF", envToF(_lastEnv.tempC));
             if (_lastEnv.humValid()) snprintf(h, sizeof(h), "%.0f%%", _lastEnv.humidity);
-            if (_lastEnv.presValid) snprintf(p, sizeof(p), "%.0fhPa", _lastEnv.pressPa / 100.0f);
+            if (_lastEnv.presValid) snprintf(p, sizeof(p), "%.2finHg", envToInHg(_lastEnv.pressPa));
             snprintf(buf, sizeof(buf), "%s  %s  %s", t, h, p);
         } else {
             snprintf(buf, sizeof(buf), "%s", _envOk ? "env: waiting" : "env: no unit");
@@ -856,7 +947,8 @@ private:
 
         d.setTextDatum(middle_center);
         d.setTextColor(_c(90, 90, 130), TFT_BLACK);
-        d.drawString(_mode == MODE_LIVE ? "tap to photograph" : "logging silently",
+        d.drawString(_mode == MODE_LIVE ? "tap to photograph  |  < swipe to stop"
+                                        : "logging silently  |  < swipe to stop",
                      W / 2, H - 62);
 
         d.fillRoundRect(8, H - 40, W - 16, 34, 5, _c(30, 12, 12));
@@ -881,6 +973,8 @@ private:
         d.setTextColor(_c(110, 110, 150), TFT_BLACK);
         d.drawString(_syncIdx < (int)_pending.size() ? _pending[_syncIdx].c_str() : "finishing",
                      W / 2, H / 2 + 20);
+        d.setTextColor(_c(90, 90, 130), TFT_BLACK);
+        d.drawString("< swipe to stop after this one", W / 2, H - 18);
         d.endWrite();
     }
 };
