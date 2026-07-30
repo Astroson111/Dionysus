@@ -37,11 +37,21 @@ static const uint8_t SET_LEDC_RGB[SET_LEDC_N][3] = {
     {220, 220, 230},  // White
 };
 
+// What a head-pat does. Both reuse existing machinery: the pet ring picks from the
+// same nine-colour palette as the listening ring, and the sound is synthesised on
+// the fly rather than shipped as a file.
+static const int     SET_PETSND_N = 4;
+static const char*   SET_PETSND_NAMES[SET_PETSND_N] = {"Off", "Purr", "Bark", "Chirp"};
+
 // Defaults (first boot / missing key): Volume Medium, Mic Medium, LED Full (= pre-change), color Purple.
-static const int   SET_VOL_DEFAULT  = 1;
-static const int   SET_MIC_DEFAULT  = 1;
-static const int   SET_LED_DEFAULT  = 2;
-static const int   SET_LEDC_DEFAULT = 0;
+// Pet colour defaults to Pink and pet sound to Purr — the values that were hardcoded
+// before these became settings, so an existing unit behaves identically until touched.
+static const int   SET_VOL_DEFAULT    = 1;
+static const int   SET_MIC_DEFAULT    = 1;
+static const int   SET_LED_DEFAULT    = 2;
+static const int   SET_LEDC_DEFAULT   = 0;
+static const int   SET_PETC_DEFAULT   = 1;   // index into SET_LEDC_* — Pink
+static const int   SET_PETSND_DEFAULT = 1;   // Purr
 
 // Ghost Hunting holds the drawer slot Network used to occupy, so it is ON by
 // default — a permanent mode, not an opt-in. The toggle survives as a way to hide
@@ -57,6 +67,8 @@ extern int   gSpeakerVolume;      // = SET_VOL_LEVELS[gVolIdx]
 extern int   gMicMagnification;   // = SET_MIC_LEVELS[gMicIdx]
 extern float gLedBrightness;      // = SET_LED_LEVELS[gLedIdx]
 extern bool  gGhostEnabled;       // Ghost Hunting visible in the drawer
+extern int   gPetColorIdx;        // pet ring colour — index into SET_LEDC_*
+extern int   gPetSoundIdx;        // pet sound — index into SET_PETSND_NAMES
 
 void settingsLoad();              // read indices from NVS "sc" + apply (call once at boot)
 void settingsSetVol(int idx);     // set + persist + apply
@@ -64,6 +76,13 @@ void settingsSetMic(int idx);
 void settingsSetLed(int idx);
 void settingsSetLedColor(int idx);
 void settingsSetGhost(bool on);
+// Plays the currently-selected pet sound once. Defined in the .ino, because the
+// TalkApp instance that owns the waveform is constructed after this header is
+// included — same bridge as camVisionCapture().
+void petSoundPreview();
+
+void settingsSetPetColor(int idx);
+void settingsSetPetSound(int idx);
 
 void   launchWifiPortal();        // captive Dio-Setup portal — phone at 192.168.4.1 (defined in .ino)
 void   launchWifiSlots();         // saved-network slot list + per-slot keyboard entry (defined in .ino)

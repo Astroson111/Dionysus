@@ -199,6 +199,8 @@ int   gSpeakerVolume    = SET_VOL_LEVELS[SET_VOL_DEFAULT];
 int   gMicMagnification = SET_MIC_LEVELS[SET_MIC_DEFAULT];
 float gLedBrightness    = SET_LED_LEVELS[SET_LED_DEFAULT];
 bool  gGhostEnabled     = SET_GHOST_DEFAULT;   // Ghost Hunting visible in the drawer
+int   gPetColorIdx      = SET_PETC_DEFAULT;    // pet ring colour
+int   gPetSoundIdx      = SET_PETSND_DEFAULT;  // pet sound
 
 // Last head-pat time — stamped in _cueLeds() (LED path, already reads pet), read
 // by TalkApp's dead-air exit so petting counts as activity. Timestamp only; it
@@ -232,11 +234,15 @@ void settingsLoad() {
     gLedIdx      = constrain((int)sPrefs.getInt("led",  SET_LED_DEFAULT),  0, 2);
     gLedColorIdx = constrain((int)sPrefs.getInt("ledc", SET_LEDC_DEFAULT), 0, SET_LEDC_N - 1);
     gGhostEnabled = sPrefs.getBool("ghost", SET_GHOST_DEFAULT);
+    gPetColorIdx  = constrain((int)sPrefs.getInt("petc", SET_PETC_DEFAULT), 0, SET_LEDC_N - 1);
+    gPetSoundIdx  = constrain((int)sPrefs.getInt("petsnd", SET_PETSND_DEFAULT), 0, SET_PETSND_N - 1);
     sPrefs.end();
     _settingsApply();
     Serial.printf("[settings] vol=%s mic=%s led=%s color=%s ghost=%s\n",
                   SET_VOL_NAMES[gVolIdx], SET_MIC_NAMES[gMicIdx], SET_LED_NAMES[gLedIdx],
                   SET_LEDC_NAMES[gLedColorIdx], gGhostEnabled ? "on" : "off");
+    Serial.printf("[settings] pet: %s ring, %s sound\n",
+                  SET_LEDC_NAMES[gPetColorIdx], SET_PETSND_NAMES[gPetSoundIdx]);
 }
 
 void settingsSetVol(int idx) {
@@ -261,6 +267,16 @@ void settingsSetLedColor(int idx) {
 }
 // Toggling this only adds/removes the drawer tile — GhostApp stays registered, so
 // app indices (and anything that remembers one) are unaffected either way.
+void settingsSetPetColor(int idx) {
+    gPetColorIdx = constrain(idx, 0, SET_LEDC_N - 1);
+    sPrefs.begin(NVS_NS, false); sPrefs.putInt("petc", gPetColorIdx); sPrefs.end();
+}
+// Takes effect on the NEXT pet: TalkApp rebuilds its one-shot buffer when it
+// notices the index changed, rather than synthesising on every touch.
+void settingsSetPetSound(int idx) {
+    gPetSoundIdx = constrain(idx, 0, SET_PETSND_N - 1);
+    sPrefs.begin(NVS_NS, false); sPrefs.putInt("petsnd", gPetSoundIdx); sPrefs.end();
+}
 void settingsSetGhost(bool on) {
     gGhostEnabled = on;
     sPrefs.begin(NVS_NS, false); sPrefs.putBool("ghost", gGhostEnabled); sPrefs.end();
@@ -1123,6 +1139,11 @@ static GhostApp     ghostApp;
 static DndApp       dndApp;
 static SettingsApp  settingsApp;
 
+// Settings > Pet Sound preview — must sit AFTER talkApp is constructed, which is
+// why it lives here rather than beside camVisionCapture(). purr() plays whichever
+// waveform gPetSoundIdx selects and already refuses to stomp TTS or a live mic.
+void petSoundPreview() { talkApp.purr(); }
+
 // ── Servo constants ───────────────────────────────────────────────────────────
 static const int TILT_HOME    = 450;   // 45.0° — physical center for pitch
 static const int TILT_MIN     =  50;   // 5.0°  — rated floor (BSP allows 0, but 5° is spec)
@@ -1449,9 +1470,10 @@ static int _cueLeds() {   // returns pet intensity 0..9 (for the pet-smile trigg
     bool listening = (face.getState() == Ph3b3Face::LISTENING);
     int  mode      = pet > 0 ? 2 : (listening ? 1 : 0);
 
-    if (mode == 2) {                   // PET → pink (locked), brighter the harder you pet
+    if (mode == 2) {                   // PET → Settings > Pet Color, brighter the harder you pet
         float b = (0.55f + 0.45f * (pet >= 6 ? 1.0f : pet / 6.0f)) * gLedBrightness;
-        uint8_t r = (uint8_t)(255 * b), g = (uint8_t)(45 * b), bl = (uint8_t)(140 * b);
+        const uint8_t* pc = SET_LEDC_RGB[gPetColorIdx];
+        uint8_t r = (uint8_t)(pc[0] * b), g = (uint8_t)(pc[1] * b), bl = (uint8_t)(pc[2] * b);
         for (int i = 0; i < 12; i++) M5StackChan.setRgbColor(i, r, g, bl);
         M5StackChan.refreshRgb();
     } else if (mode == 1) {            // LISTENING → LED Color breathe (~25 fps)
@@ -1502,15 +1524,27 @@ void loop() {
     // (frown → smile + brighten, see Ph3b3Face::render). Never while an app/overlay/
     // keyboard/camera owns the screen, nor during recording/speaking. Guardrail:
     // petting can't trigger PTT/karaoke.
-    if (pet > 0 && faceLive &&
-        (face.getState() == Ph3b3Face::IDLE || face.getState() == Ph3b3Face::FOCUSED ||
-         face.getState() == Ph3b3Face::ERROR)) {
-        face.petTouch();
-        // Soft purr — ONLY when the mic is off (talkApp PH_IDLE) so it can't grab the
-        // shared I2S bus from an active mic, and never over TTS (purr() guards that).
-        // Cooldown so sustained petting purrs every few seconds, not every frame.
+    if (pet > 0) {
+        // The FACE reaction still needs a live face — petTouch() animates something
+        // that isn't being rendered otherwise, and would surface as a stale smile
+        // on the way back to Talk.
+        if (faceLive &&
+            (face.getState() == Ph3b3Face::IDLE || face.getState() == Ph3b3Face::FOCUSED ||
+             face.getState() == Ph3b3Face::ERROR)) {
+            face.petTouch();
+        }
+        // The SOUND is no longer tied to the face being visible. Petting her inside
+        // Karaoke, D&D, Settings or Ghost Hunting used to do nothing audible, which
+        // read as "the pet function is broken" — the LED lit, but nothing answered.
+        //
+        // Still gated on: the active app not asking for quiet (a pet noise during an
+        // EVP capture would be recorded AS evidence, and starting the speaker would
+        // steal the mic's shared I2S bus), the mic being idle, and purr()'s own guard
+        // against stomping TTS or playback. Cooldown so sustained petting answers
+        // every few seconds rather than every frame.
+        bool quiet = appMgr.active() && appMgr.active()->wantsQuiet();
         static uint32_t sLastPurrMs = 0;
-        if (talkApp.micIdle() && millis() - sLastPurrMs > 3500) {
+        if (!quiet && talkApp.micIdle() && millis() - sLastPurrMs > 3500) {
             talkApp.purr();
             sLastPurrMs = millis();
         }

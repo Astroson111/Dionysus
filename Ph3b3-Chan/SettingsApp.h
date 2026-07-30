@@ -78,11 +78,12 @@ private:
 
     static const int TITLE_Y = 14;   // "Settings"
     static const int HINT_Y  = 34;   // swipe hint
-    // Six rows at 30 px start at 48 and end at 228 — the last row has to clear
-    // the 240 px panel, so adding a row means shrinking ROW_H, not extending down.
-    static const int ROW_Y0  = 48;
-    static const int ROW_H   = 30;
-    static const int N_ROWS  = 6;    // 0 WiFi, 1 Mic, 2 Volume, 3 LED, 4 Color, 5 Ghost Hunt
+    // Eight rows at 24 px start at 44 and end at 236 — inside the 240 px panel with
+    // 4 px to spare. Adding a row means shrinking ROW_H again, never extending down;
+    // anything past 240 is simply off the bottom of the screen and unreachable.
+    static const int ROW_Y0  = 44;
+    static const int ROW_H   = 24;
+    static const int N_ROWS  = 8;    // WiFi, Mic, Volume, LED, Color, Pet Color, Pet Sound, Ghost
     static const int SWIPE_EXIT = 70;
 
     // BGR-correct color565 (named _col; picolibc defines _C as a macro).
@@ -107,6 +108,16 @@ private:
         const uint8_t* c = SET_LEDC_RGB[gLedColorIdx]; float b = gLedBrightness;
         _ringPreview((uint8_t)(c[0] * b), (uint8_t)(c[1] * b), (uint8_t)(c[2] * b));
     }
+    // Preview the pet ring in its own colour, so the row is judged by the light it
+    // makes rather than by the word next to it.
+    void _petPreview() {
+        const uint8_t* c = SET_LEDC_RGB[gPetColorIdx];
+        float b = gLedBrightness > 0.6f ? gLedBrightness : 0.6f;
+        _ringPreview((uint8_t)(c[0] * b), (uint8_t)(c[1] * b), (uint8_t)(c[2] * b));
+    }
+    // Play the sound you just picked. Off stays silent, which is its own preview.
+    void _petSoundPreview() { petSoundPreview(); }
+
     void _colorPreview() {
         const uint8_t* c = SET_LEDC_RGB[gLedColorIdx];
         float b = gLedBrightness > 0.6f ? gLedBrightness : 0.6f;
@@ -123,7 +134,9 @@ private:
             case 2: settingsSetVol((gVolIdx + 1) % 3);        break;
             case 3: settingsSetLed((gLedIdx + 1) % 3); _brightnessPreview(); break;
             case 4: settingsSetLedColor((gLedColorIdx + 1) % SET_LEDC_N); _colorPreview(); break;
-            case 5: settingsSetGhost(!gGhostEnabled);         break;  // gates the whole Ghost Hunting mode
+            case 5: settingsSetPetColor((gPetColorIdx + 1) % SET_LEDC_N); _petPreview(); break;
+            case 6: settingsSetPetSound((gPetSoundIdx + 1) % SET_PETSND_N); _petSoundPreview(); break;
+            case 7: settingsSetGhost(!gGhostEnabled);         break;  // gates the whole Ghost Hunting mode
         }
         _dirty = true;   // value changed → redraw the panel
     }
@@ -167,6 +180,8 @@ private:
         _drawRow(2, "Volume",     SET_VOL_NAMES[gVolIdx],    false);
         _drawRow(3, "LED",        SET_LED_NAMES[gLedIdx],    false);
         _drawRow(4, "Color",      SET_LEDC_NAMES[gLedColorIdx], false);
-        _drawRow(5, "Ghost Hunt", gGhostEnabled ? "On" : "Off", true);
+        _drawRow(5, "Pet Color",  SET_LEDC_NAMES[gPetColorIdx], false);
+        _drawRow(6, "Pet Sound",  SET_PETSND_NAMES[gPetSoundIdx], false);
+        _drawRow(7, "Ghost Hunt", gGhostEnabled ? "On" : "Off", true);
     }
 };

@@ -114,11 +114,22 @@ public:
     // Soft one-shot purr on a pet. Guarded: never over TTS/any playback. Caller must
     // also confirm micIdle() so we don't grab the I2S bus from an active mic.
     void purr() {
+        if (gPetSoundIdx <= 0) return;                // Settings → Pet Sound = Off
         if (M5.Speaker.isPlaying(0)) return;          // never stomp TTS or any audio
-        if (!_purrReady) { _genPurr(); _purrReady = true; }
+        // One buffer, refilled only when the chosen sound actually changes — a pet
+        // must not pay for a 4480-sample synthesis on every touch.
+        if (!_purrReady || _petBuilt != gPetSoundIdx) {
+            switch (gPetSoundIdx) {
+                case 2:  _genBark();  break;
+                case 3:  _genChirp(); break;
+                default: _genPurr();  break;
+            }
+            _petBuilt  = gPetSoundIdx;
+            _purrReady = true;
+        }
         if (!M5.Speaker.isEnabled()) M5.Speaker.begin();
         M5.Speaker.setVolume(gSpeakerVolume);         // match the system volume (was unset → silent)
-        M5.Speaker.playRaw(_purrBuf, PURR_SAMPLES, PURR_RATE, false, 1, 0);   // non-blocking
+        M5.Speaker.playRaw(_purrBuf, _petLen, PURR_RATE, false, 1, 0);   // non-blocking
     }
 
     void update() override {
@@ -451,8 +462,10 @@ private:
     WiFiClientSecure _tls;
     HTTPClient       _http;
     WiFiUDP          _dbgUdp;   // [DBG-STATE] fire-and-forget state telemetry to Nyx
-    int16_t          _purrBuf[PURR_SAMPLES];   // synthesised pet purr (lazy-filled)
+    int16_t          _purrBuf[PURR_SAMPLES];   // synthesised pet sound (lazy-filled)
     bool             _purrReady = false;
+    int              _petBuilt  = -1;          // which SET_PETSND_* is in the buffer
+    int              _petLen    = PURR_SAMPLES;// a bark is shorter than a purr
     bool             _dbgUdpReady = false;   // WiFiUDP must be begin()'d before it will send
 
     // ── Base64 helpers ────────────────────────────────────────────────────────
@@ -853,7 +866,45 @@ private:
     // tiny CoreS3 speaker's range, unlike a bass purr) with a ~32 Hz tremolo giving
     // it a trill/purr quality, under a short attack/release envelope. Phase is
     // integrated so the glide has no discontinuities. Filled once, then reused.
+    // A bark/chirp trims _petLen; _genPurr restores it to the full buffer.
+    // Bark: a fast noisy burst with a falling pitch. The CoreS3 speaker has no bass
+    // to speak of, so the "dog" quality has to come from the noise blended over the
+    // tone and the sharp 6 ms attack rather than from low frequencies.
+    void _genBark() {
+        _petLen = 2200;                                  // ~140 ms — short and sharp
+        const float dur = (float)_petLen / PURR_RATE;
+        float phase = 0.0f;
+        uint32_t rng = 0x2545F491;                       // fixed seed: same bark every time
+        for (int i = 0; i < _petLen; i++) {
+            float t   = (float)i / PURR_RATE;
+            float env = min(t / 0.006f, (dur - t) / 0.070f);   // 6ms attack, 70ms decay
+            env = env < 0.0f ? 0.0f : (env > 1.0f ? 1.0f : env);
+            env *= env;                                  // sharpen the tail into a bark, not a beep
+            float freq = 700.0f - 320.0f * (t / dur);    // falling pitch: 700 → 380 Hz
+            phase += 2.0f * M_PI * freq / PURR_RATE;
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;   // xorshift noise
+            float noise = ((int32_t)(rng & 0xFFFF) - 32768) / 32768.0f;
+            float v = 0.72f * sinf(phase) + 0.28f * noise;
+            _purrBuf[i] = (int16_t)(v * env * 16000.0f);
+        }
+    }
+
+    // Chirp: two quick upward blips — a bright acknowledgement with no animal in it.
+    void _genChirp() {
+        _petLen = 2560;                                  // ~160 ms
+        const float half = (float)_petLen / 2;
+        float phase = 0.0f;
+        for (int i = 0; i < _petLen; i++) {
+            float u    = fmodf((float)i, half) / half;   // 0..1 within each blip
+            float env  = sinf(M_PI * u);                 // smooth in and out, twice
+            float freq = 900.0f + 700.0f * u;
+            phase += 2.0f * M_PI * freq / PURR_RATE;
+            _purrBuf[i] = (int16_t)(sinf(phase) * env * 13000.0f);
+        }
+    }
+
     void _genPurr() {
+        _petLen = PURR_SAMPLES;
         const float dur = (float)PURR_SAMPLES / PURR_RATE;
         float phase = 0.0f;
         for (int i = 0; i < PURR_SAMPLES; i++) {
