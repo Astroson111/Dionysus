@@ -7,6 +7,20 @@ For the full reference — every setting, the karaoke format, the landmines — 
 
 ---
 
+> ## ⚠️ Before you use Ghost Hunting
+>
+> Dio's Ghost Hunting mode **records audio, and photographs in Live Capture** — with
+> no light, sound or on-screen sign that anyone else in the room can see.
+>
+> Recording-consent law varies by country and by US state, and in a number of states
+> recording people without the consent of everyone present is a criminal offence.
+> Privacy expectations and private-property rules apply on top of that.
+>
+> **Say out loud that you are recording, before you start.** The **EVP audio** switch
+> off — or Record Room mode — captures environment only, no audio, no photographs.
+> Full notice in [README.md](README.md). Not legal advice; this is on the operator.
+
+
 ## Before you start: Dio is a body, not a brain
 
 **Dio does not work on her own.** She records your voice, sends it to the
@@ -18,7 +32,7 @@ Get Ph3b3 running first and note three things:
 
 | You need | Looks like | Where to find it |
 |---|---|---|
-| Server IP | `192.168.0.16` | the machine running Ph3b3 |
+| Server IP | `192.0.2.10` *(yours will differ)* | the machine running Ph3b3 |
 | Port | `7331` | the default |
 | Login | user + password | what you set during Ph3b3's first-run setup |
 
@@ -26,7 +40,7 @@ Check it answers before you touch the robot — **note the `https://`, it is not
 optional** (plain `http://` returns nothing and looks like a firewall block):
 
 ```bash
-curl -k -u <user>:<pass> https://192.168.0.16:7331/health
+curl -k -u <user>:<pass> https://<your-server-ip>:7331/health
 ```
 
 ## What you need
@@ -53,7 +67,7 @@ Edit it with your server details. This file is gitignored — it never gets
 committed, and you should never put real credentials anywhere else:
 
 ```c
-#define SC_PH3B3_HOST "192.168.0.16"
+#define SC_PH3B3_HOST "192.0.2.10"   // your Ph3b3 machine
 #define SC_PH3B3_PORT 7331
 #define SC_PH3B3_USER "your-user"
 #define SC_PH3B3_PASS "your-pass"

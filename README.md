@@ -12,6 +12,30 @@ voice-synced captions.
 > Extracted 2026-07-12 from the `ph3b3` monorepo into its own home. The Ph3b3 server (STT,
 > reasoning, TTS) lives separately; Dio talks to it over HTTPS on the LAN.
 
+> ### ⚠️ Recording law is your responsibility, not the firmware's
+>
+> **EVP Recorder and Live Capture record audio. Live Capture also takes photographs.**
+> She does this **silently** — there is no light, sound, or on-screen indicator that
+> anyone else in the room can see. That makes it your job to tell people.
+>
+> Recording laws vary enormously by country and, in the US, **by state**. US federal
+> law allows one-party consent, but **roughly a dozen states require consent from
+> everyone being recorded** — and in those states recording a conversation without it
+> can be a criminal offence, not merely inadmissible. Which states, and exactly what
+> counts as a "conversation", changes; look up the rules where you actually are
+> rather than trusting a list in a README.
+>
+> Beyond consent, expectations of privacy still apply: bathrooms, changing areas,
+> bedrooms, someone else's home, and most businesses and private property need
+> permission before you record anything at all — and photographs raise the bar again.
+>
+> **Practical rule: say out loud that you are recording, before you start.** If
+> anyone objects, turn the **EVP audio** switch off — Record Room mode captures
+> environment only and records no audio and no photographs whatsoever.
+>
+> This is not legal advice, and the author of this firmware is not responsible for
+> how you use it.
+
 **Ecosystem:** [Ph3b3](https://github.com/astroson111/ph3b3) — the local server (STT · reasoning ·
 TTS) · [Iris](https://github.com/astroson111/iris) — the wearable combadge, Ph3b3's other body ·
 [Control Panel](https://github.com/astroson111/ph3b3/tree/main/static) — the local web PWA (served
@@ -94,6 +118,9 @@ The card must be **FAT32** — the ESP32 SD library cannot mount exFAT (a big ca
 on Windows is usually exFAT; reformat it FAT32).
 
 ## Ghost Hunting — recording a room
+> ⚠️ **She records audio and photographs, silently.** Read the recording-law
+> notice at the top of this README before you use this with other people present.
+
 Second tile in the drawer. Needs an SD card, and an
 **ENV-III** on Grove Port A for the environmental log (without one she still records,
 and says so). Full contract: **[docs/dio_ghost_hunting.md](docs/dio_ghost_hunting.md)**.
@@ -105,6 +132,11 @@ Three ways to record, sharing one session format:
 | **Record Room** | ENV telemetry only, every 5 s. No mic, no camera — a baseline of what the room does when nothing is asking it anything. |
 | **EVP Recorder** | 10-second WAV chunks (mono 16-bit, 16 kHz), each tagged with the ENV reading taken beside it. Camera stays off. |
 | **Live Capture** | The same audio, plus **tap anywhere to photograph**. Every chunk and every photo carries an ENV snapshot and a timestamp. |
+
+The **EVP audio** switch on the menu is authoritative over the mode: with it off,
+EVP Recorder and Live Capture record no audio at all, and the manifest records
+`audio: false` plus an `audio_disabled_by_switch` entry rather than implying a
+session holds audio it does not. It persists across reboots.
 
 The bottom strip is **STOP** in all three. Everything lands on the card under
 `/investigations/<session_id>/` as it happens — `audio/`, `photos/`, and an
@@ -138,7 +170,7 @@ esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash \
 **Verify the device before flashing.** Dio's USB serial is silent (USB-Serial-JTAG) and its
 splash reads "Ph3b3", so it can be confused with the Iris combadge — confirm the MAC first:
 ```bash
-esptool --port /dev/ttyACM0 read-mac     # Dio = 44:1b:f6:e5:56:60
+esptool --port /dev/ttyACM0 read-mac     # note YOUR unit's MAC and check it every flash
 ```
 
 ## Landmines (don't trip)
