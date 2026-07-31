@@ -54,13 +54,18 @@ public:
             Serial.printf("[CM] UP   onTab=%d dragging=%d open=%d\n", (int)_onTab, (int)_dragging, (int)_open);
             if (_onTab) {
                 if (!_dragging) {
-                    if (_open) {
-                        _open = false;
-                        Serial.println("[CM] → closed menu");
-                    } else {
-                        g_crescentTapped = true;
-                        Serial.println("[CM] → g_crescentTapped=true");
-                    }
+                    // A TAP on the moon opens/closes the drawer. It used to set
+                    // g_crescentTapped instead, which TalkApp read as "start a
+                    // voice turn" — so the only way into the menu was a swipe
+                    // nobody could see was available, and the visible control did
+                    // something else entirely. The README already described a tap
+                    // as opening it; the code just never did.
+                    //
+                    // Nothing is lost from the voice path: TalkApp still starts a
+                    // turn on a tap anywhere OUTSIDE this 60x60 corner, which is
+                    // the whole of her face.
+                    _open = !_open;
+                    Serial.printf("[CM] → tap toggled menu open=%d\n", (int)_open);
                 } else {
                     _open = (_progress >= SWIPE_THRESH);
                     Serial.printf("[CM] → swipe commit open=%d\n", (int)_open);
