@@ -169,6 +169,20 @@ static const char SRV_PORT_KEY[] = "srv_port";
 static const char SRV_USER_KEY[] = "srv_user";
 static const char SRV_PASS_KEY[] = "srv_pass";
 
+// A host field receives pasted URLs. Strip what a browser would tolerate and a
+// socket will not — scheme and path — so "https://nyx:7331/" cannot be stored as
+// a hostname. Used by BOTH the portal and the on-device editor, so the two
+// cannot drift apart on what counts as a valid address.
+static String _sanitizeHost(String h) {
+    h.trim();
+    int scheme = h.indexOf("://");           // "https://nyx" -> "nyx"
+    if (scheme >= 0) h = h.substring(scheme + 3);
+    int slash = h.indexOf('/');              // drop any path
+    if (slash >= 0) h = h.substring(0, slash);
+    h.trim();
+    return h;
+}
+
 static void _saveServer(const String& h, int p, const String& u, const String& pw) {
     // One transaction — all four fields together, never a partial record.
     sPrefs.begin(NVS_NS, false);
@@ -201,6 +215,7 @@ float gLedBrightness    = SET_LED_LEVELS[SET_LED_DEFAULT];
 bool  gGhostEnabled     = SET_GHOST_DEFAULT;   // Ghost Hunting visible in the drawer
 int   gPetColorIdx      = SET_PETC_DEFAULT;    // pet ring colour
 int   gPetSoundIdx      = SET_PETSND_DEFAULT;  // pet sound
+bool  gEvpAudio         = SET_EVPAUDIO_DEFAULT; // Ghost Hunting captures audio
 
 // Last head-pat time — stamped in _cueLeds() (LED path, already reads pet), read
 // by TalkApp's dead-air exit so petting counts as activity. Timestamp only; it
@@ -221,6 +236,9 @@ bool camVisionCapture() { return camServer.captureDisplayPush(); }
 // before CamServer.h too. Declared `extern size_t camCaptureToSd(const char*);`.
 size_t camCaptureToSd(const char* path) { return camServer.captureToSd(path); }
 
+// Live Capture viewfinder — same bridge reason as above.
+bool camPreviewToScreen() { return camServer.previewToScreen(); }
+
 static void _settingsApply() {
     gSpeakerVolume    = SET_VOL_LEVELS[gVolIdx];
     gMicMagnification = SET_MIC_LEVELS[gMicIdx];
@@ -236,6 +254,7 @@ void settingsLoad() {
     gGhostEnabled = sPrefs.getBool("ghost", SET_GHOST_DEFAULT);
     gPetColorIdx  = constrain((int)sPrefs.getInt("petc", SET_PETC_DEFAULT), 0, SET_LEDC_N - 1);
     gPetSoundIdx  = constrain((int)sPrefs.getInt("petsnd", SET_PETSND_DEFAULT), 0, SET_PETSND_N - 1);
+    gEvpAudio     = sPrefs.getBool("evpaud", SET_EVPAUDIO_DEFAULT);
     sPrefs.end();
     _settingsApply();
     Serial.printf("[settings] vol=%s mic=%s led=%s color=%s ghost=%s\n",
@@ -277,6 +296,10 @@ void settingsSetPetSound(int idx) {
     gPetSoundIdx = constrain(idx, 0, SET_PETSND_N - 1);
     sPrefs.begin(NVS_NS, false); sPrefs.putInt("petsnd", gPetSoundIdx); sPrefs.end();
 }
+void settingsSetEvpAudio(bool on) {
+    gEvpAudio = on;
+    sPrefs.begin(NVS_NS, false); sPrefs.putBool("evpaud", gEvpAudio); sPrefs.end();
+}
 void settingsSetGhost(bool on) {
     gGhostEnabled = on;
     sPrefs.begin(NVS_NS, false); sPrefs.putBool("ghost", gGhostEnabled); sPrefs.end();
@@ -288,15 +311,65 @@ void settingsSetGhost(bool on) {
 static int _healthCheck() {
     WiFiClientSecure tls;
     tls.setInsecure();               // LAN mkcert self-signed cert
-    tls.setTimeout(8000);
+    // 3 s, not 8. This runs from loop() and blocks it; the server is a machine on
+    // the same LAN, so anything slower than this is down rather than busy, and
+    // waiting longer only lengthens a visible freeze.
+    tls.setTimeout(3000);
     HTTPClient http;
     if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/health", true)) return -1000;
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
     http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
-    http.setTimeout(8000);
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
     int code = http.GET();
     http.end();
     return code;                     // 2xx online; 401/403 denied; <0 no route
+}
+
+// ── Clock ────────────────────────────────────────────────────────────────────
+// NOTHING else on this device ever sets the RTC, so it holds whatever it was last
+// left on — in practice UTC, while Nyx runs local time. That is a silent four-hour
+// skew, and it matters because investigation bundles are joined to Phoebe's hunt
+// records by wall-clock time, and she stamps hers with naive local time. A skewed
+// bundle does not error; it matches nothing, and reads as "no hunt was running".
+//
+// Sync to the SERVER, not to NTP. The server's clock is the one the join actually
+// compares against, so syncing to it is correct by construction — and it needs no
+// DNS and no timezone string carried on the device.
+int  gClockOffsetMin = 0;       // server's UTC offset in minutes, recorded in manifests
+bool gClockSynced    = false;   // false → RTC stamps are of unknown origin, don't trust them
+
+static bool _syncClockFromServer() {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    WiFiClientSecure tls; tls.setInsecure(); tls.setTimeout(6000);
+    HTTPClient http;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/time", true)) return false;
+    http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
+    http.setTimeout(6000);
+    int code = http.GET();
+    String body = (code == HTTP_CODE_OK) ? http.getString() : String();
+    http.end();
+    if (code != HTTP_CODE_OK) { Serial.printf("[clock] /time -> %d\n", code); return false; }
+
+    JsonDocument doc;
+    if (deserializeJson(doc, body)) return false;
+    const char* iso = doc["iso"];
+    if (!iso) return false;
+
+    int y, mo, dd, hh, mi, ss;
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &y, &mo, &dd, &hh, &mi, &ss) != 6) return false;
+    if (y < 2020 || mo < 1 || mo > 12 || dd < 1 || dd > 31) return false;  // refuse nonsense
+
+    struct tm t = {};
+    t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = dd;
+    t.tm_hour = hh; t.tm_min = mi; t.tm_sec = ss;
+    M5.Rtc.setDateTime(&t);
+
+    gClockOffsetMin = doc["offset_min"] | 0;
+    gClockSynced    = true;
+    Serial.printf("[clock] set from server: %s (utc offset %d min)\n", iso, gClockOffsetMin);
+    return true;
 }
 
 // POST a tiny status JSON to /argus/heartbeat (fleet observability). Rides the
@@ -307,13 +380,14 @@ static void _sendArgusHeartbeat() {
     if (WiFi.status() != WL_CONNECTED) return;
     WiFiClientSecure tls;
     tls.setInsecure();
-    tls.setTimeout(6000);
+    tls.setTimeout(2500);   // LAN; a slower answer means down, not busy
     HTTPClient http;
     if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/argus/heartbeat", true)) return;
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
     http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
     http.addHeader("Content-Type", "application/json");
-    http.setTimeout(6000);
+    http.setConnectTimeout(2500);
+    http.setTimeout(2500);
     // Battery + charging (M5Unified PMIC). Unavailable → JSON null, never a guess.
     int32_t _lvl = M5.Power.getBatteryLevel();
     char batStr[8];
@@ -773,8 +847,19 @@ static void _runPortal() {
     });
 
     server.on("/save", HTTP_POST, [&]() {
-        String host = server.arg("host"); host.trim();
+        // Sanitised, not merely trimmed. Typing "https://nyx:7331/" into a field
+        // labelled Host is the obvious mistake and nothing used to warn you — it
+        // just stored an unreachable string and reported "no route" forever.
+        // A port typed here wins over the port field, since it is the more
+        // specific thing the operator actually typed.
+        String host = _sanitizeHost(server.arg("host"));
         int    port = server.arg("port").toInt();
+        int    hcolon = host.lastIndexOf(':');
+        if (hcolon > 0) {
+            int p2 = host.substring(hcolon + 1).toInt();
+            if (p2 > 0 && p2 < 65536) port = p2;
+            host = host.substring(0, hcolon);
+        }
 
         static const char* SSID_ARGS[] = {"ssid", "ssid1", "ssid2"};
         static const char* PASS_ARGS[] = {"pass", "pass1", "pass2"};
@@ -1011,6 +1096,69 @@ static bool _wsEditSlot(int i) {
     return true;
 }
 
+// ── Server target editor (Settings > Server) ─────────────────────────────────
+// DHCP moves Nyx. Before this, correcting her address meant the phone portal,
+// which on Iris you cannot even reach without wiping WiFi credentials first —
+// the 2026-07-29 audit's Fault B took a day to chase for exactly that reason.
+// The address you must fix to reach the server should not itself require the
+// server, or a phone.
+//
+// Writes through _saveServer() so the record stays ATOMIC: user and pass are
+// carried over untouched, never a partial write (the Iris split-config lesson).
+void launchServerEdit() {
+    auto& d = M5StackChan.Display();
+
+    String host = tkPrompt("Ph3b3 host (IP or name)", false, gSrvHost);
+    if (host.length() == 0) return;                  // cancelled — change nothing
+    host = _sanitizeHost(host);
+    if (host.length() == 0) return;
+
+    // A port typed into the host field is the documented footgun (audit item 5).
+    // Split it out and say so rather than refusing, or silently dialling ":0".
+    int  port     = gSrvPort;
+    bool tookPort = false;
+    int  colon    = host.lastIndexOf(':');
+    if (colon > 0) {
+        int p = host.substring(colon + 1).toInt();
+        if (p > 0 && p < 65536) { port = p; tookPort = true; }
+        host = host.substring(0, colon);
+    }
+
+    if (!tookPort) {
+        String ps = tkPrompt("Port", false, String(gSrvPort));
+        if (ps.length()) {
+            int p = ps.toInt();
+            if (p > 0 && p < 65536) port = p;
+        }
+    }
+
+    _saveServer(host, port, gSrvUser, gSrvPass);     // atomic; creds preserved
+    Serial.printf("[srv] target set from Settings: %s:%d\n", host.c_str(), port);
+
+    // Prove it immediately. A settings screen that accepts an address without
+    // saying whether anything answers is how a stale IP survives for a week.
+    d.fillScreen(TFT_BLACK);
+    d.setTextDatum(middle_center);
+    d.setTextSize(1);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    d.drawString(host + ":" + String(port), d.width() / 2, 96);
+    if (tookPort) d.drawString("(port taken from the host you typed)", d.width() / 2, 116);
+    d.drawString("checking...", d.width() / 2, 136);
+
+    int code = _healthCheck();
+    bool ok  = (code >= 200 && code < 300);
+    // 401/403 means something IS there and answering — the address is right even
+    // if the key is not, which is a completely different problem to "no route".
+    bool answering = (code == 401 || code == 403);
+    d.fillRect(0, 128, d.width(), 24, TFT_BLACK);
+    d.setTextColor(ok ? TFT_GREEN : (answering ? TFT_YELLOW : TFT_RED), TFT_BLACK);
+    d.drawString(ok        ? "online"
+               : answering ? "reached it, but auth was refused"
+                           : "no answer at that address", d.width() / 2, 136);
+    delay(2200);
+    _refreshHealthStatus();
+}
+
 void launchWifiSlots() {
     auto& d = M5StackChan.Display();
     String ssids[SC_MAX_NETS], passes[SC_MAX_NETS];
@@ -1101,11 +1249,21 @@ static void wifiSupervisorTick() {
         // Recover a stale non-online status word: re-probe /health every 20s ONLY
         // while not online. Stops once online — no probe cost or face stutter when
         // healthy. Covers a transient failure latched by the one-shot boot probe.
-        if (sSyncDone && millis() - sLastArgusHb > ARGUS_HEARTBEAT_MS) {
+        // Both calls below are SYNCHRONOUS TLS and block loop() for as long as
+        // their timeout allows. An app that is capturing cannot afford that: the
+        // mic queue holds ~256 ms, so a single stalled heartbeat does not slow the
+        // recording, it puts a hole in it. Freezing the UI mid-session is the
+        // milder half of the problem.
+        //
+        // Skipped, not deferred — a heartbeat that is 90 s late carries no useful
+        // information, and Argus reading her as silent while she records is a
+        // truthful description of what she is doing.
+        bool capturing = appMgr.active() && appMgr.active()->isRecording();
+        if (!capturing && sSyncDone && millis() - sLastArgusHb > ARGUS_HEARTBEAT_MS) {
             sLastArgusHb = millis();
             _sendArgusHeartbeat();
         }
-        if (sSyncDone && !sHealthOnline && millis() - sLastHealth > 20000) {
+        if (!capturing && sSyncDone && !sHealthOnline && millis() - sLastHealth > 20000) {
             sLastHealth = millis();
             _refreshHealthStatus();
         }
@@ -1407,6 +1565,10 @@ void setup() {
             // so a transient hiccup here doesn't stick. (Iris lesson)
             _refreshHealthStatus();
             sLastHealth = millis();
+            // Before anything can timestamp a recording. Failure is non-fatal —
+            // sessions still record, they just carry clock:"device" and are not
+            // joined to a hunt on time.
+            _syncClockFromServer();
         } else {
             // Every filled slot failed at boot → captive setup portal (onboarding).
             // Runtime drops are the watchdog's job (retry forever), not this.
@@ -1469,6 +1631,28 @@ static int _cueLeds() {   // returns pet intensity 0..9 (for the pet-smile trigg
     if (pet > 0) gLastPetMs = millis();   // activity signal for the dead-air exit (timestamp only)
     bool listening = (face.getState() == Ph3b3Face::LISTENING);
     int  mode      = pet > 0 ? 2 : (listening ? 1 : 0);
+
+    // ── RECORDING TALLY — outranks pet and listening ────────────────────────
+    // The only outward sign that she is capturing audio or images. Deliberately
+    // ABOVE pet in priority: petting her must not mask a live microphone.
+    //
+    // It also ignores the LED brightness setting's floor. Off is a preference for
+    // status lights; it is not a licence to record people invisibly, so the tally
+    // keeps a hard minimum no settings knob can take below.
+    if (appMgr.active() && appMgr.active()->isRecording()) {
+        float b = gLedBrightness < 0.35f ? 0.35f : gLedBrightness;   // hard floor
+        float pulse = 0.55f + 0.45f * (0.5f + 0.5f * sinf(millis() / 400.0f));
+        // Phosphor green — the uncanny one, not a friendly status green and not
+        // camera red. It has to be unmistakable as "this thing is listening" from
+        // across a dark room, and it is the only colour in the fleet that means it.
+        uint8_t r = (uint8_t)(90  * b * pulse);
+        uint8_t g = (uint8_t)(255 * b * pulse);
+        uint8_t bl = (uint8_t)(30 * b * pulse);
+        for (int i = 0; i < 12; i++) M5StackChan.setRgbColor(i, r, g, bl);
+        M5StackChan.refreshRgb();
+        lastMode = 3;
+        return pet;                    // still report pet so the rest of loop() works
+    }
 
     if (mode == 2) {                   // PET → Settings > Pet Color, brighter the harder you pet
         float b = (0.55f + 0.45f * (pet >= 6 ? 1.0f : pet / 6.0f)) * gLedBrightness;

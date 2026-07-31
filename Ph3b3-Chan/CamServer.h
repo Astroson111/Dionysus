@@ -155,6 +155,32 @@ public:
         return written;
     }
 
+    // ── Live viewfinder (Ghost Hunting, Live Capture) ─────────────────────────
+    // Grab one frame and put it straight on the LCD. No JPEG encode, no SD, no
+    // network — the sensor's QVGA RGB565 buffer is already exactly the 320x240
+    // panel, so this is a memcpy-speed push and nothing more.
+    //
+    // Called on a throttle, NOT every loop: each grab competes with the mic for
+    // time, and this runs while audio is being captured. See GhostApp's preview
+    // interval for the budget.
+    bool previewToScreen() {
+        if (!_camOk) return false;
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (!fb) return false;
+        bool ok = false;
+        if (fb->format == PIXFORMAT_RGB565) {
+            M5.Display.startWrite();
+            bool prevSwap = M5.Display.getSwapBytes();
+            M5.Display.setSwapBytes(false);   // native LE — see captureDisplayPush
+            M5.Display.pushImage(0, 0, fb->width, fb->height, (uint16_t*)fb->buf);
+            M5.Display.setSwapBytes(prevSwap);
+            M5.Display.endWrite();
+            ok = true;
+        }
+        esp_camera_fb_return(fb);
+        return ok;
+    }
+
 private:
     WebServer* _http    = nullptr;
     bool       _camOk   = false;

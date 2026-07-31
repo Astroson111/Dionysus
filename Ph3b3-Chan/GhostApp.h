@@ -2,6 +2,7 @@
 #include "AppBase.h"
 #include "EnvIII.h"
 #include "SettingsStore.h"
+#include "BackButton.h"
 #include <M5StackChan.h>
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -16,6 +17,13 @@ extern String gSrvHost; extern int gSrvPort; extern String gSrvUser; extern Stri
 // Photo capture, forwarded through the .ino because CamServer is constructed
 // after this header is included (same trick as TalkApp's camVisionCapture).
 extern size_t camCaptureToSd(const char* path);
+extern bool   camPreviewToScreen();
+
+// Clock provenance, set by the .ino when it syncs the RTC from Nyx. A session
+// records which it had: timestamps from an unsynced RTC are of unknown origin
+// and must not be silently joined to anything.
+extern int  gClockOffsetMin;
+extern bool gClockSynced;
 
 // ── Ghost Hunting ────────────────────────────────────────────────────────────
 //
@@ -63,6 +71,12 @@ static const int      GH_CHUNK_SAMPLES = GH_AUDIO_RATE * GH_CHUNK_SEC;
 // path. Queue depth is ours alone; DMA depth is shared.
 static const int      GH_SLICE         = 2048;    // 128 ms @ 16 kHz
 static const int      GH_WRITE_SLICE   = 4096;    // bytes of WAV flushed per update()
+// Viewfinder cadence for Live Capture. Deliberately NOT as fast as possible: each
+// frame grab competes with the mic, whose queue holds ~256 ms. At 200 ms a frame
+// costs a fraction of that cushion and the tape stays whole; chasing 30 fps would
+// trade the audio for a smoother picture, which is the wrong way round for a
+// device whose job is EVP.
+static const uint32_t GH_PREVIEW_MS    = 200;
 
 class GhostApp : public AppBase {
 public:
@@ -75,6 +89,11 @@ public:
     // Silent only while the mic is actually capturing. Record Room takes no audio,
     // so a pet may still be heard there.
     bool wantsQuiet() const override { return _state == RUNNING && _micOn; }
+    // Record Room captures no audio and no images — nothing of a person — so it
+    // does not raise the tally. EVP and Live Capture do.
+    bool isRecording() const override {
+        return _state == RUNNING && (_micOn || _mode == MODE_LIVE);
+    }
     const char* name() const override { return "Ghost Hunting"; }
 
     void init() override {
@@ -148,6 +167,41 @@ private:
     }
 
     static const int GH_SWIPE_EXIT = 70;   // same threshold Settings uses
+    // Four big circles, one per mode. ONE source of truth for both drawing and
+    // hit-testing — the previous strip had literals in the draw code and screen
+    // fractions in the tap handler, so what you could see and what responded were
+    // different rectangles, and the middle tiles could not be selected at all.
+    //
+    // The true top corners are already taken: the crescent tab owns x<60,y<60 and
+    // the back button owns the top-right. So the grid sits below both.
+    static const int GH_CIRC_R = 36;
+    static constexpr int GH_CX[4] = { 85, 235,  85, 235 };
+    static constexpr int GH_CY[4] = { 98,  98, 174, 174 };
+
+    static int _hitsCircle(int x, int y) {
+        for (int i = 0; i < MODE_N; i++) {
+            int dx = x - GH_CX[i], dy = y - GH_CY[i];
+            if (dx * dx + dy * dy <= GH_CIRC_R * GH_CIRC_R) return i;
+        }
+        return -1;
+    }
+    static const char* _modeShort(int m) {
+        static const char* n[MODE_N] = {"ROOM", "EVP", "LIVE", "SYNC"};
+        return (m >= 0 && m < MODE_N) ? n[m] : "?";
+    }
+    static const char* _modeTiny(int m) {
+        static const char* n[MODE_N] = {"env only", "audio", "audio+pics", "upload"};
+        return (m >= 0 && m < MODE_N) ? n[m] : "";
+    }
+
+    // EVP-audio switch, bottom-right of the menu. Its hit box is tested BEFORE
+    // the scroll zones, because it sits inside the bottom-third region that
+    // would otherwise scroll the list out from under the finger.
+    static const int SW_W = 40, SW_H = 18;
+    static bool _hitsSwitch(int x, int y, int W, int H) {
+        return x >= W - SW_W - 12 && x <= W - 12 &&
+               y >= H - 26 && y <= H - 26 + SW_H + 6;
+    }
 
     GState  _state   = CHOOSING;
     int     _sel     = 0;
@@ -258,13 +312,22 @@ private:
 
         // Checked before anything else, so it works even in Live Capture where
         // a tap anywhere else takes a photo.
-        if (_hitsBack(tx, ty)) { _swipeBack(); return; }
+        if (bbHits(tx, ty)) { _swipeBack(); return; }
 
         if (_state == CHOOSING) {
-            if (ty < H / 4)          { _sel = (_sel > 0) ? _sel - 1 : MODE_N - 1; _dirty = true; }
-            else if (ty > 3 * H / 4) { _sel = (_sel + 1) % MODE_N;                _dirty = true; }
-            else if (_sel == MODE_SYNC) _startSync();
-            else                        _startSession(_sel);
+            if (_hitsSwitch(tx, ty, M5StackChan.Display().width(), H)) {
+                settingsSetEvpAudio(!gEvpAudio);
+                _dirty = true;
+                return;
+            }
+            // Tap the circle you want. Big targets, no scroll-then-confirm dance.
+            int idx = _hitsCircle(tx, ty);
+            if (idx >= 0) {
+                _sel = idx;
+                _dirty = true;
+                if (idx == MODE_SYNC) _startSync();
+                else                  _startSession(idx);
+            }
             return;
         }
 
@@ -315,19 +378,27 @@ private:
         snprintf(kv, sizeof(kv),
                  "\"session_id\":\"%s\",\"device\":\"%s\",\"mode\":\"%s\","
                  "\"env_unit\":\"%s\",\"audio\":%s,\"photos\":%s,"
-                 "\"sample_rate\":%lu,\"chunk_sec\":%lu",
+                 "\"sample_rate\":%lu,\"chunk_sec\":%lu,"
+                 "\"clock\":\"%s\",\"tz_offset_min\":%d",
                  _sid, SC_DEVICE_NAME, _modeSlug(mode),
                  _envOk ? "env-iii" : "absent",
-                 mode == MODE_ROOM ? "false" : "true",
+                 (mode != MODE_ROOM && gEvpAudio) ? "true" : "false",
                  mode == MODE_LIVE ? "true"  : "false",
-                 (unsigned long)GH_AUDIO_RATE, (unsigned long)GH_CHUNK_SEC);
+                 (unsigned long)GH_AUDIO_RATE, (unsigned long)GH_CHUNK_SEC,
+                 gClockSynced ? "server" : "device", gClockOffsetMin);
         _append("session_start", kv);
 
         // First ENV reading up front so even a session that dies in its first
         // second carries a baseline rather than only a header.
         _pollEnv(true);
 
-        if (mode != MODE_ROOM && !_startAudio()) {
+        // The switch is authoritative over the mode: EVP Recorder with audio off
+        // records env only, and says so in the manifest rather than producing a
+        // session that claims to hold audio and does not.
+        if (mode != MODE_ROOM && !gEvpAudio) {
+            _append("info", "\"what\":\"audio_disabled_by_switch\"");
+            Serial.println("[ghost] EVP audio switch is off — env only");
+        } else if (mode != MODE_ROOM && !_startAudio()) {
             _append("error", "\"what\":\"audio_unavailable\"");
             Serial.println("[ghost] audio unavailable — continuing ENV-only");
         }
@@ -374,9 +445,22 @@ private:
         if (_wavOpen) _flushWavSlice();     // one slice per frame; mic keeps running
 
         if (_micOn) _pumpAudio();
+
+        // Live Capture shows what it is capturing. The overlay is repainted over
+        // each frame rather than relying on the dirty flag, because the camera
+        // push overwrites the whole screen every time.
+        if (_mode == MODE_LIVE && now - _lastPreviewMs >= GH_PREVIEW_MS) {
+            _lastPreviewMs = now;
+            if (camPreviewToScreen()) {
+                _drawLiveOverlay();
+                if (_micOn) _pumpAudio();   // the grab took time; refill at once
+                return;                     // preview owns the screen this frame
+            }
+        }
         if (now - _lastRedrawMs >= 1000) { _lastRedrawMs = now; _dirty = true; }
     }
     uint32_t _lastRedrawMs = 0;
+    uint32_t _lastPreviewMs = 0;
 
     // ─────────────────────────────────────────────────────────────────────────
     // ENV
@@ -832,13 +916,6 @@ private:
         return M5StackChan.Display().color565(r, g, b);
     }
 
-    // Back-button hit zone, top-right. Deliberately large and in the same place
-    // on every screen — a way out you have to remember is not a way out.
-    static const int BACK_X = 252, BACK_Y = 2, BACK_W = 66, BACK_H = 30;
-    static bool _hitsBack(int x, int y) {
-        return x >= BACK_X && x < BACK_X + BACK_W && y >= BACK_Y && y < BACK_Y + BACK_H;
-    }
-
     void _header(const char* title) {
         auto& d = M5StackChan.Display();
         d.fillScreen(TFT_BLACK);
@@ -849,13 +926,7 @@ private:
         d.fillSmoothCircle(22, 22, 14, _c(200, 100, 255));
         d.fillSmoothCircle(30, 20, 14, TFT_BLACK);
 
-        // Explicit back button, because a swipe is not discoverable.
-        d.fillRoundRect(BACK_X, BACK_Y, BACK_W, BACK_H, 5, _c(28, 14, 60));
-        d.drawRoundRect(BACK_X, BACK_Y, BACK_W, BACK_H, 5, _c(120, 70, 230));
-        d.setTextDatum(middle_center);
-        d.setTextSize(1);
-        d.setTextColor(_c(210, 170, 255), _c(28, 14, 60));
-        d.drawString("< back", BACK_X + BACK_W / 2, BACK_Y + BACK_H / 2);
+        bbDraw(false);   // shared control; raw RGB here, not the face's BGR swap
 
         d.setTextDatum(top_center);
         d.setTextSize(1);
@@ -871,26 +942,40 @@ private:
 
         d.setTextDatum(top_center);
         d.setTextColor(_c(70, 70, 110), TFT_BLACK);
-        d.drawString("^ scroll ^   < swipe to exit", W / 2, 24);
+        d.drawString("tap a mode   |   < swipe to exit", W / 2, 24);
 
-        int startY = 44, tileH = 34;
         for (int i = 0; i < MODE_N; i++) {
-            bool sel = (i == _sel);
-            int  y   = startY + i * tileH;
-            if (sel) {
-                d.fillRoundRect(8, y, W - 16, tileH - 6, 5, _c(22, 10, 55));
-                d.drawRoundRect(8, y, W - 16, tileH - 6, 5, _c(120, 70, 230));
-            }
-            d.setTextDatum(middle_left);
-            d.setTextSize(sel ? 2 : 1);
-            d.setTextColor(sel ? TFT_CYAN : _c(110, 110, 150), TFT_BLACK);
-            d.drawString(_modeName(i), 20, y + (tileH - 6) / 2);
+            int cx = GH_CX[i], cy = GH_CY[i];
+            bool sync = (i == MODE_SYNC);
+            d.fillSmoothCircle(cx, cy, GH_CIRC_R, _c(22, 10, 55));
+            // Sync is an action, not a recording mode — cyan sets it apart from
+            // the three that capture something.
+            for (int k = 0; k < 2; k++)      // 2 px ring, drawn as two circles
+                d.drawCircle(cx, cy, GH_CIRC_R - k,
+                             sync ? _c(60, 200, 220) : _c(120, 70, 230));
+            d.setTextDatum(middle_center);
+            d.setTextSize(2);
+            d.setTextColor(sync ? _c(120, 225, 235) : TFT_CYAN, _c(22, 10, 55));
+            d.drawString(_modeShort(i), cx, cy - 7);
+            d.setTextSize(1);
+            d.setTextColor(_c(120, 115, 160), _c(22, 10, 55));
+            d.drawString(_modeTiny(i), cx, cy + 12);
         }
 
         d.setTextDatum(bottom_center);
         d.setTextSize(1);
         d.setTextColor(_c(90, 90, 130), TFT_BLACK);
-        d.drawString(_modeBlurb(_sel), W / 2, H - 26);
+
+        // EVP audio switch — the mic is the point of a hunt, so whether it is
+        // armed should be visible on the way in, not buried in Settings.
+        int sx = W - SW_W - 12, sy = H - 24, r = SW_H / 2;
+        d.setTextDatum(middle_right);
+        d.setTextColor(gEvpAudio ? _c(180, 150, 230) : _c(90, 90, 130), TFT_BLACK);
+        d.drawString("EVP audio", sx - 8, sy + r);
+        d.fillRoundRect(sx, sy, SW_W, SW_H, r,
+                        gEvpAudio ? _c(140, 20, 255) : _c(42, 33, 69));
+        d.fillSmoothCircle(gEvpAudio ? (sx + SW_W - r) : (sx + r), sy + r, r - 2,
+                           gEvpAudio ? _c(210, 170, 255) : _c(110, 100, 150));
 
         // When the ENV-III is missing, the footer carries the bus scan instead of
         // a bare "not detected" — the scan is the difference between a diagnosis
@@ -903,6 +988,33 @@ private:
                        TFT_BLACK);
         d.drawString(foot, W / 2, H - 8);
         d.endWrite();
+    }
+
+    // Drawn ON TOP of a camera frame, so it stays sparse — the picture is the
+    // point. Timer, counters, and the two controls that must always be reachable.
+    void _drawLiveOverlay() {
+        auto& d = M5StackChan.Display();
+        int W = d.width(), H = d.height();
+        uint32_t sec = (millis() - _sessionStartMs) / 1000;
+
+        d.fillRect(0, 0, W, 20, TFT_BLACK);
+        d.setTextDatum(middle_left);
+        d.setTextSize(1);
+        d.setTextColor(_c(90, 255, 30), TFT_BLACK);      // same green as the tally
+        char buf[48];
+        snprintf(buf, sizeof(buf), "REC %02lu:%02lu",
+                 (unsigned long)(sec / 60), (unsigned long)(sec % 60));
+        d.drawString(buf, 8, 10);
+        d.setTextDatum(middle_right);
+        d.setTextColor(_c(150, 150, 190), TFT_BLACK);
+        snprintf(buf, sizeof(buf), "aud %d  pic %d  env %d",
+                 _audioCount, _photoCount, _envCount);
+        d.drawString(buf, W - 8, 10);
+
+        d.fillRect(0, H - 20, W, 20, TFT_BLACK);
+        d.setTextDatum(middle_center);
+        d.setTextColor(_c(120, 115, 160), TFT_BLACK);
+        d.drawString("tap to photograph   |   < swipe to stop", W / 2, H - 10);
     }
 
     void _drawRunning() {

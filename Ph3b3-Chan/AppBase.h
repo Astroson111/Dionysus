@@ -24,4 +24,8 @@ public:
     // corrupts the recording; and a pet noise during an EVP session would be
     // recorded AS evidence, which is worse than losing the noise.
     virtual bool wantsQuiet() const { return false; }
+    // True while this app is capturing a person: microphone open, or camera armed.
+    // Drives the LED tally, which is the ONLY signal someone else in the room
+    // gets. A recording device that gives no outward sign is not an honest one.
+    virtual bool isRecording() const { return false; }
 };

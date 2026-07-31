@@ -1,4 +1,5 @@
 #pragma once
+#include "BackButton.h"
 #include "AppBase.h"
 #include "AppManager.h"
 #include <M5Unified.h>
@@ -80,7 +81,10 @@ public:
             _wasTouch = false;
             int dx = _lastX - _downX, dy = _lastY - _downY;
             if (dx < -SWIPE_EXIT && abs(dy) < 55) { _back(); return; }
-            if (abs(dx) < 14 && abs(dy) < 14) _onTap(_downX, _downY);
+            if (abs(dx) < 14 && abs(dy) < 14) {
+                if (bbHits(_downX, _downY)) { _back(); return; }
+                _onTap(_downX, _downY);
+            }
         }
     }
 
@@ -93,6 +97,7 @@ public:
             case DICE:  _drawDice();  break;
             case SHEET: _drawSheet(); break;
         }
+        bbDraw();          // after the screen, so nothing paints over it
         _dirty = false;
     }
 

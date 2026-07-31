@@ -4,6 +4,21 @@ Derived from source (`GhostApp.h`, `EnvIII.h`, `CamServer.h`, and Ph3b3's
 `/investigations/*` endpoints). This is the read: what the mode records, what
 lands on the card, and what a synced bundle looks like on Nyx.
 
+## Before anything else — recording law
+
+EVP Recorder and Live Capture capture audio; Live Capture also captures stills.
+She gives **no outward indication** that she is recording — no light, no tone,
+nothing on screen that a second person can read from across a room.
+
+Consent rules vary by jurisdiction and, in the US, by state; a number of states
+require consent from *every* party to a recorded conversation, and breaching that
+can be criminal rather than merely inadmissible. Expectation-of-privacy rules
+apply independently of consent, and photography raises the bar further.
+
+Announce that you are recording before starting. If anyone objects, the **EVP
+audio** switch off (or Record Room mode) captures environment only — no audio,
+no photographs. Not legal advice; the operator carries this, not the firmware.
+
 ## Hardware
 
 | Part | Detail |

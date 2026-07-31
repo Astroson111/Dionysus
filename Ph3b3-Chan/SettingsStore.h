@@ -61,6 +61,11 @@ static const int   SET_PETSND_DEFAULT = 1;   // Purr
 // Ghost" failure closed for anyone who wants it gone.
 static const bool  SET_GHOST_DEFAULT = true;
 
+// Whether a Ghost Hunting session captures audio at all. Defaults ON: the mic
+// is the point of an EVP session, and a recorder that silently captures nothing
+// is the worst failure this app has.
+static const bool  SET_EVPAUDIO_DEFAULT = true;
+
 // Runtime state — DEFINED in Ph3b3-Chan.ino.
 extern int   gVolIdx, gMicIdx, gLedIdx, gLedColorIdx;
 extern int   gSpeakerVolume;      // = SET_VOL_LEVELS[gVolIdx]
@@ -69,6 +74,8 @@ extern float gLedBrightness;      // = SET_LED_LEVELS[gLedIdx]
 extern bool  gGhostEnabled;       // Ghost Hunting visible in the drawer
 extern int   gPetColorIdx;        // pet ring colour — index into SET_LEDC_*
 extern int   gPetSoundIdx;        // pet sound — index into SET_PETSND_NAMES
+extern bool  gEvpAudio;           // Ghost Hunting captures audio (EVP)
+extern String gSrvHost; extern int gSrvPort;   // shown on the Server row
 
 void settingsLoad();              // read indices from NVS "sc" + apply (call once at boot)
 void settingsSetVol(int idx);     // set + persist + apply
@@ -83,7 +90,9 @@ void petSoundPreview();
 
 void settingsSetPetColor(int idx);
 void settingsSetPetSound(int idx);
+void settingsSetEvpAudio(bool on);
 
 void   launchWifiPortal();        // captive Dio-Setup portal — phone at 192.168.4.1 (defined in .ino)
+void   launchServerEdit();       // Ph3b3 host/port editor — DHCP moves, so this must be on-device
 void   launchWifiSlots();         // saved-network slot list + per-slot keyboard entry (defined in .ino)
 String wifiConnectedSsid();       // SSID we're associated with right now, "" when down (defined in .ino)
