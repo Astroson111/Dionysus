@@ -20,9 +20,13 @@
 // in which a press is lost.
 //
 // powerTick() is the fix: update and check, cheap enough to drop inside any
-// blocking wait. The 1000ms hold itself is NOT adjustable — it is the AXP2101's
-// hardware floor (register 0x27 bits[3:2]=0b00), so the only thing that can be
-// improved is whether we are looking when it fires.
+// blocking wait. The 1000ms threshold itself is not worth changing, so the only
+// thing to improve is whether we are looking when it fires.
+//
+// Do NOT read that 1000ms as "the hardware floor" — see the note in
+// Ph3b3-Chan.ino loop(). There is a SECOND, much longer hold (~6s) that the
+// AXP2101 acts on entirely by itself, and it is the only way to power her down
+// when this software path is not running.
 void requestPowerOff();          // defined in Ph3b3-Chan.ino (needs safeHome())
 
 // For waits that do NOT poll at all. Updates, then checks.

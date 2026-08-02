@@ -1690,9 +1690,26 @@ void loop() {
     M5StackChan.update();
 
     // Side-button deliberate hold → safe-home servos then PMIC power-off.
-    // Power = 1000ms deliberate hold (AXP2101 hardware floor, register 0x27 bits[3:2]=0b00).
-    // Intentional: prevents accidental power-off on the demo body. Tap does not trigger power.
-    // AXP2101 mapping: wasHold() = long press (>=1s fired while held); wasClicked() = short tap (<1s, on release).
+    // There are TWO power-button holds and they are easy to confuse. This line is
+    // only the first one.
+    //
+    //   ~1s  SOFTWARE. The AXP2101 raises a long-press event at the threshold set
+    //        in its config (register 0x27 bits[3:2]=0b00) and the line below POLLS
+    //        it — so it only works while something is calling M5.update(). Hung
+    //        firmware never reaches it. 1s is deliberate: it stops an accidental
+    //        power-off on the demo body, and a tap does not trigger power.
+    //        wasHold() = long press (>=1s, fired while held);
+    //        wasClicked() = short tap (<1s, on release).
+    //
+    //   ~6s  HARDWARE. Keep holding and the PMIC cuts power on its own, with no
+    //        firmware involvement whatsoever. This is the ONLY way to power her
+    //        down when she is wedged or the screen is dead. Unplug USB as well,
+    //        or the rails stay up and the hold appears to do nothing.
+    //
+    // Verified 2026-08-01: a brownout latch left her dark and unresponsive, and it
+    // survived a cable swap and a battery test. Only the 6s hardware hold cleared
+    // it. The previous wording here called 1000ms "the AXP2101 hardware floor",
+    // which reads as though no longer hold exists — that cost an entire evening.
     if (M5.BtnPWR.wasHold()) requestPowerOff();
 
     wifiSupervisorTick();
