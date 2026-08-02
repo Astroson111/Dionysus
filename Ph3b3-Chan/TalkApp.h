@@ -400,7 +400,14 @@ private:
     static constexpr int      JUNK_MIN_LEN          = 2;      // transcript chars below this → noise
     static constexpr int      PTT_RATE      = 16000;
     static constexpr int      PTT_MAX       = PTT_RATE * 12;  // 12s hard cap = 384 KB PSRAM (fixed-cap capture)
-    static constexpr int      CHUNK_SAMP    = 2048;           // ~93 ms @ 22050 Hz; larger = fewer gaps
+    // ~372 ms per buffer, 743 ms double-buffered. Was 2048 (93 ms / 186 ms), and
+    // 186 ms of headroom is less than a single WiFi retry: any hiccup longer than
+    // that and the speaker runs dry mid-word, which is the choppiness heard on
+    // long stories. Playback needs a sustained ~57 KB/s of base64 over TLS, so
+    // stalls are routine and the buffer has to absorb them rather than hope.
+    // Costs 32 KB of static DRAM instead of 8 KB — nothing against the CoreS3's
+    // 512 KB, and the capture path's 384 KB already lives in PSRAM.
+    static constexpr int      CHUNK_SAMP    = 8192;
     // Pet purr — a short soft warble synthesised once into _purrBuf, played on a pet
     // only when micIdle() (PH_IDLE) and the speaker is free.
     static constexpr int      PURR_RATE     = 16000;
@@ -1075,6 +1082,7 @@ private:
         uint8_t halfLo      = 0;
         bool  halfReady     = false;
         char  b4[4]; int b4pos = 0;
+        uint32_t wavRate    = 22050;  // read from each chunk's header, never assumed
         bool  keepGoing     = true;   // false at end of ONE chunk's audio field
         bool  abort         = false;  // barge-in / watchdog → stop the whole reply
         uint32_t speakSweepMs = 0;
@@ -1090,13 +1098,30 @@ private:
             while (M5.Speaker.isPlaying(0) >= 2) { powerTick(); delay(1); }
             if (abort) return;   // barge-in/watchdog only; gating on !keepGoing here
                                  // would drop every chunk's tail samples.
-            M5.Speaker.playRaw(pcmBuf[fillIdx], chunkPos, 22050, false, 1, 0);
+            M5.Speaker.playRaw(pcmBuf[fillIdx], chunkPos, wavRate, false, 1, 0);
             fillIdx ^= 1;
             chunkPos = 0;
         };
 
         auto pushByte = [&](uint8_t b) {
-            if (wavHdrSkipped++ < 44) return;     // skip this chunk's 44-byte WAV header
+            // Read the sample rate out of the header rather than assuming it.
+            // Bytes 24-27 of a canonical WAV hold it, little-endian. Hard-coding
+            // 22050 meant the server could never send anything cheaper: at
+            // 22050/16-bit/mono a ten-second chunk is ~574 KB of base64, roughly
+            // 57 KB/s sustained over TLS on an ESP32-S3. If the link cannot hold
+            // that she starves however deep the buffer is. Reading it here makes
+            // the rate a server-side decision that needs no further reflash.
+            if (wavHdrSkipped < 44) {
+                const int i = wavHdrSkipped++;
+                if (i == 24) wavRate  =  (uint32_t)b;
+                else if (i == 25) wavRate |= ((uint32_t)b) << 8;
+                else if (i == 26) wavRate |= ((uint32_t)b) << 16;
+                else if (i == 27) {
+                    wavRate |= ((uint32_t)b) << 24;
+                    if (wavRate < 8000 || wavRate > 48000) wavRate = 22050;  // sane fallback
+                }
+                return;
+            }
             if (!halfReady) { halfLo = b; halfReady = true; return; }
             if (chunkPos == 0) {
                 while (M5.Speaker.isPlaying(0) >= 2) { powerTick(); delay(1); }
