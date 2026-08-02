@@ -71,6 +71,7 @@
 #include "CrescentMenu.h"
 #include "SettingsStore.h"
 #include "TouchKeyboard.h"
+#include "PowerOff.h"
 #include "TalkApp.h"
 #include "NetworkApp.h"
 #include "KaraokeApp.h"
@@ -157,7 +158,7 @@ static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbea
 // against its own build, not the other one's.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
 #ifndef ARGUS_FW_HASH
-#define ARGUS_FW_HASH       "dio-ghost1"      // + Ghost Hunting (ENV-III, three record modes, investigation sync)
+#define ARGUS_FW_HASH       "dio-pwrhold1"    // + power-off honoured through blocking waits (audio, keyboard, splash holds)
 #endif
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
@@ -978,7 +979,7 @@ static void _wsMsg(const char* line1, const String& line2, uint16_t accent, uint
     }
     if (holdMs) {
         uint32_t t0 = millis();
-        while (millis() - t0 < holdMs) { M5StackChan.update(); delay(10); }
+        while (millis() - t0 < holdMs) { M5StackChan.update(); powerCheck(); delay(10); }
     }
 }
 
@@ -989,7 +990,7 @@ static void _wsMsg(const char* line1, const String& line2, uint16_t accent, uint
 static void _wsDrainTouch() {
     auto& d = M5StackChan.Display();
     int16_t x = 0, y = 0;
-    while (d.getTouch(&x, &y)) { M5StackChan.update(); delay(8); }
+    while (d.getTouch(&x, &y)) { M5StackChan.update(); powerCheck(); delay(8); }
     delay(60);
 }
 
@@ -1677,6 +1678,13 @@ static int _cueLeds() {   // returns pet intensity 0..9 (for the pet-smile trigg
     return pet;
 }
 
+// Single definition of "turn off", so every caller safe-homes the servos first.
+// Declared in PowerOff.h; defined here because it needs safeHome().
+void requestPowerOff() {
+    safeHome();
+    M5.Power.powerOff();
+}
+
 // ── loop ──────────────────────────────────────────────────────────────────────
 void loop() {
     M5StackChan.update();
@@ -1685,10 +1693,7 @@ void loop() {
     // Power = 1000ms deliberate hold (AXP2101 hardware floor, register 0x27 bits[3:2]=0b00).
     // Intentional: prevents accidental power-off on the demo body. Tap does not trigger power.
     // AXP2101 mapping: wasHold() = long press (>=1s fired while held); wasClicked() = short tap (<1s, on release).
-    if (M5.BtnPWR.wasHold()) {
-        safeHome();
-        M5.Power.powerOff();
-    }
+    if (M5.BtnPWR.wasHold()) requestPowerOff();
 
     wifiSupervisorTick();
     _flushVadTurn();   // off the voice path: send the last capture's VAD outcome, if any

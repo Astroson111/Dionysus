@@ -1,6 +1,7 @@
 #pragma once
 #include <M5Unified.h>
 #include <M5StackChan.h>
+#include "PowerOff.h"   // the .ino includes this header first, so pull it in directly
 
 // ── On-screen touch keyboard (blocking) ───────────────────────────────────────
 // Draws a QWERTY over the whole screen and returns the typed string when the user
@@ -112,7 +113,7 @@ inline String tkPrompt(const char* title, bool mask, const String& prefill = Str
     render();
     {
         int16_t hx = 0, hy = 0;
-        while (d.getTouch(&hx, &hy)) { M5StackChan.update(); delay(8); }
+        while (d.getTouch(&hx, &hy)) { M5StackChan.update(); powerCheck(); delay(8); }
         delay(80);   // debounce the release
     }
 

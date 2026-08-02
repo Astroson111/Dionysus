@@ -1,4 +1,5 @@
 #pragma once
+#include "PowerOff.h"
 #include "AppBase.h"
 #include "SettingsStore.h"
 #include <M5StackChan.h>
@@ -983,7 +984,7 @@ private:
         // "pending". Bounded — if it overruns we report what we have rather than
         // stalling her reply; a "pending" row is itself a finding.
         uint32_t t0 = millis();
-        while (!vadStream.sessionDone() && millis() - t0 < 500) delay(10);
+        while (!vadStream.sessionDone() && millis() - t0 < 500) { powerTick(); delay(10); }
         const bool  ok  = vadStream.streamOk();
         const char* why = vadStream.why();
         const uint32_t hf = vadStream.heapFree(), hm = vadStream.heapMax();
@@ -1086,7 +1087,7 @@ private:
                 rms += s * s;
             }
             face.setSpeakingLevel(min(1.0f, sqrtf(rms / chunkPos) * 5.0f));
-            while (M5.Speaker.isPlaying(0) >= 2) delay(1);
+            while (M5.Speaker.isPlaying(0) >= 2) { powerTick(); delay(1); }
             if (abort) return;   // barge-in/watchdog only; gating on !keepGoing here
                                  // would drop every chunk's tail samples.
             M5.Speaker.playRaw(pcmBuf[fillIdx], chunkPos, 22050, false, 1, 0);
@@ -1098,7 +1099,7 @@ private:
             if (wavHdrSkipped++ < 44) return;     // skip this chunk's 44-byte WAV header
             if (!halfReady) { halfLo = b; halfReady = true; return; }
             if (chunkPos == 0) {
-                while (M5.Speaker.isPlaying(0) >= 2) delay(1);
+                while (M5.Speaker.isPlaying(0) >= 2) { powerTick(); delay(1); }
             }
             pcmBuf[fillIdx][chunkPos++] = (int16_t)((b << 8) | halfLo);
             halfReady = false;
@@ -1289,6 +1290,7 @@ private:
             // Post-drain: let the last queued audio finish (barge-in still honoured).
             while (M5.Speaker.isPlaying(0)) {
                 M5.update();
+                powerCheck();   // M5.update() above already cleared the edge
                 int16_t tx2, ty2;
                 if (M5StackChan.Display().getTouch(&tx2, &ty2)) {
                     M5.Speaker.stop(0); M5.Speaker.end();
