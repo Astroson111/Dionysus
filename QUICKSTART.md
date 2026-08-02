@@ -163,6 +163,19 @@ The row shows the network she's *actually* on, not just "connected".
 
 ## Power (read this)
 
+### Turning her on and off
+
+- **On** — tap the side power button.
+- **Off** — hold it **~1 second**. She safe-homes the servos, then shuts down.
+- **Stuck?** — hold it **~6 seconds**. That's a hardware power-off inside the
+  AXP2101, so it works even when the firmware is hung and the screen is dark.
+  **Unplug USB too**, or the rails stay up and she boots straight back.
+
+A tap does nothing while she's running — that's deliberate, so she can't be
+switched off by accident while you're handling her.
+
+### Supply
+
 Most confusing first-day problems are power, not software. A computer's USB port
 often can't supply what she needs:
 
@@ -181,6 +194,7 @@ fine for flashing, just not as her only supply.
 | What you see | What it is |
 |---|---|
 | Nothing on serial | Normal. USB-Serial-JTAG is silent on this unit — **her screen is the instrument.** |
+| Screen dark or frozen, nothing responds | Hold power **~6s** for a hardware power-off (unplug USB too), then tap to boot. If she comes back, it was a latched power state — not corrupt firmware, and reflashing won't fix it. |
 | Splash lists networks under "no answer from:" | She tried every saved network and none replied. The setup portal opens next. |
 | Face works, but she never answers you | She's on WiFi but can't reach Ph3b3. Check the host/port in her portal, and that you used `https://`. |
 | Status word `denied` | Wrong username/password for the server. |

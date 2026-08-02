@@ -96,6 +96,30 @@ docs/                audit + hardware contracts
   only reached when the ones above it aren't there. The boot splash names the network she landed
   on (or lists the ones that didn't answer).
 
+## Power — on, off, and when she's stuck
+The side **power button** does three different things depending on how long you hold it.
+
+| Press | What happens |
+|-------|--------------|
+| **Tap** (<1s) | Nothing, deliberately — a tap can't switch her off by accident while she's being handled. When she's already off, a tap **turns her on**. |
+| **Hold ~1s** | Normal shutdown. The firmware catches it, **safe-homes the servos** so her head isn't left leaning under load, then powers down. |
+| **Hold ~6s** | **Hardware** power-off. The AXP2101 cuts the rails itself, with no firmware involved — so it still works when she's frozen, the screen is dark, or nothing else responds. |
+
+**The 6-second hold is the one to remember.** The 1-second hold is a *software* path: the
+firmware has to be running and polling for it. If she's wedged, that press is never seen and
+the button can look dead. Keep holding — at around 6 seconds the power-management chip acts
+on its own, no code required.
+
+> **On USB? Unplug it as well.** With USB attached the rails stay up and she comes straight
+> back, which makes the hold appear to do nothing. A genuine power-cycle needs the cable out
+> *and* the button held.
+
+That full power-cycle is also the fix for a **latched power state** — a dark, unresponsive
+screen that survives reflashing. If she comes back afterwards, the firmware was never the
+problem.
+
+Cold boot to connected is about **9 seconds**.
+
 ## Karaoke — bring your own music
 **No music ships with this repo — supply your own tracks** (and respect the copyright of
 whatever you load; that's on you, not this project). Dio's `KaraokeApp` plays **WAV** files
