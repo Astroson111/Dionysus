@@ -18,3 +18,8 @@ build/
 *.m4a
 *.ogg
 *.aac
+
+# Pan variant build tree. Separate from build/ so a Pan build cannot be mistaken
+# for a Dio one — though note arduino-cli overwrites build/ regardless, so a Dio
+# rebuild is still required after building Pan.
+build-pan/
