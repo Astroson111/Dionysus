@@ -150,6 +150,17 @@ static bool     sHealthOnline  = false;   // last /health probe reached the serv
 static uint32_t sLastHealth    = 0;       // millis() of the last /health probe
 static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbeat POST
 
+// Result of the last heartbeat POST. 0 = never attempted; negative = HTTPClient
+// transport error (-1 connection refused, -11 read timeout, …); otherwise the
+// HTTP status.
+//
+// Declared up here because the heartbeat cannot report its own failure — if the
+// POST is what breaks, nothing it writes arrives. So the code is carried out on
+// the NEXT /emotion GET instead, which is the one channel proven to reach Nyx
+// from this device. Same reasoning as the VAD diagnostic: on this unit USB
+// serial is silent, so a fault that only prints is a fault nobody sees.
+static int      sLastHbCode    = 0;
+
 // ── Argus fleet heartbeat ─────────────────────────────────────────────────────
 // Dio POSTs a tiny status JSON to Ph3b3's /argus/heartbeat every 60s, on the same
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
@@ -351,6 +362,10 @@ static void _fetchEmotion() {
     if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/emotion", true)) return;
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
     http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
+    // Carry the last heartbeat's outcome out on the call that works. Costs one
+    // short header on a request already being made, and it is the only way this
+    // device can report a failure in the channel that IS the failure.
+    if (sLastHbCode) http.addHeader("X-Ph3b3-Hb", String(sLastHbCode));
     http.setConnectTimeout(3000);
     http.setTimeout(3000);
     int code = http.GET();
@@ -439,14 +454,23 @@ static void _sendArgusHeartbeat() {
     if (WiFi.status() != WL_CONNECTED) return;
     WiFiClientSecure tls;
     tls.setInsecure();
-    tls.setTimeout(2500);   // LAN; a slower answer means down, not busy
+    // 3000, not 2500. Every other call from this device allows 3000 and they all
+    // land; the heartbeat allowed 2500 and stopped arriving — no rejection at the
+    // server, no ARGUS log line, nothing. A TLS handshake plus POST that finishes
+    // between 2.5s and 3.0s fails only this one, which is exactly the pattern
+    // observed. Matching the calls that work removes the difference rather than
+    // guessing at it.
+    tls.setTimeout(3000);   // LAN; a slower answer means down, not busy
     HTTPClient http;
-    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/argus/heartbeat", true)) return;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/argus/heartbeat", true)) {
+        sLastHbCode = -1000;                 // could not even open the connection
+        return;
+    }
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
     http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
     http.addHeader("Content-Type", "application/json");
-    http.setConnectTimeout(2500);
-    http.setTimeout(2500);
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
     // Battery + charging (M5Unified PMIC). Unavailable → JSON null, never a guess.
     int32_t _lvl = M5.Power.getBatteryLevel();
     char batStr[8];
@@ -459,7 +483,9 @@ static void _sendArgusHeartbeat() {
         "{\"battery\":%s,\"charging\":%s,\"rssi\":%d,\"uptime\":%lu,\"firmware_hash\":\"%s\",\"free_heap\":%u}",
         batStr, chgStr, (int)WiFi.RSSI(),
         (unsigned long)(millis() / 1000UL), ARGUS_FW_HASH, (unsigned)ESP.getFreeHeap());
-    http.POST((uint8_t*)body, n);
+    sLastHbCode = http.POST((uint8_t*)body, n);
+    if (sLastHbCode < 200 || sLastHbCode >= 300)
+        Serial.printf("[argus] heartbeat POST -> %d\n", sLastHbCode);
     http.end();
 }
 
