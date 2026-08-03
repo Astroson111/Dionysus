@@ -789,6 +789,56 @@ static uint16_t _pcol(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 
+// ── On-device escape hatch from the portal screen ────────────────────────────
+// The setup card tells you to join an AP and open a browser, and until now that
+// was the only way out of it. When the phone portal fails — and on this device
+// it has, silently, accepting credentials the captive-portal browser never
+// actually POSTed — the screen showing the IP became a dead end you could only
+// leave by reflashing.
+//
+// The slot list already offers "Phone setup" as a way IN to the portal. This is
+// the missing way back, so the two onboarding routes point at each other instead
+// of the phone being a one-way door.
+//
+// Declared here because the editor lives further down the file with the rest of
+// the slot UI; it belongs there, not hoisted up to satisfy a call site.
+static bool _wsEditSlot(int i);
+static void _wsDrainTouch();
+
+static const int PORTAL_BTN_Y = 208;
+static const int PORTAL_BTN_H = 28;
+
+// Drawn once on entry, and again if the on-device editor is cancelled — the
+// keyboard overwrites the whole screen, so coming back has to repaint it.
+static void _drawPortalCard() {
+    auto& d = M5StackChan.Display();
+    int cx = d.width() / 2;
+    d.fillScreen(_pcol(8, 6, 20));
+    d.setTextDatum(top_center);
+    d.setTextSize(2); d.setTextColor(_pcol(200, 130, 255), _pcol(8, 6, 20));
+    d.drawString("WiFi Setup", cx, 14);
+    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
+    d.drawString("On your phone, join WiFi:", cx, 56);
+    d.setTextSize(2); d.setTextColor(_pcol(150, 240, 170), _pcol(8, 6, 20));
+    d.drawString(SC_DEVICE_LABEL "-Setup", cx, 80);
+    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
+    d.drawString("then open in a browser:", cx, 124);
+    d.setTextSize(2); d.setTextColor(_pcol(150, 210, 255), _pcol(8, 6, 20));
+    d.drawString("192.168.4.1", cx, 148);
+    d.setTextSize(1); d.setTextColor(_pcol(150, 140, 190), _pcol(8, 6, 20));
+    d.drawString("Enter your WiFi name + key", cx, 186);
+
+    // Same footer-button styling as the slot list, so the two onboarding screens
+    // read as one thing rather than two.
+    d.fillRoundRect(8, PORTAL_BTN_Y, d.width() - 16, PORTAL_BTN_H, 6, _pcol(26, 16, 58));
+    d.drawRoundRect(8, PORTAL_BTN_Y, d.width() - 16, PORTAL_BTN_H, 6, _pcol(90, 55, 165));
+    d.setTextDatum(middle_center);
+    d.setTextSize(1); d.setTextColor(_pcol(150, 240, 170), _pcol(26, 16, 58));
+    d.drawString("No phone? Enter WiFi here", cx, PORTAL_BTN_Y + PORTAL_BTN_H / 2);
+    d.setTextDatum(top_center);
+}
+
+
 static void _runPortal() {
     Serial.println("[wifi] portal — " SC_DEVICE_LABEL "-Setup 192.168.4.1");
     face.setState(Ph3b3Face::CONNECTING);
@@ -977,29 +1027,36 @@ static void _runPortal() {
     // Static setup screen so this mode is OBVIOUS instead of looking like a hang.
     // (The CONNECTING face's "connecting" label read as "stuck connecting".)
     // Drawn once; the loop below no longer calls face.update(), so it persists.
-    {
-        auto& d = M5StackChan.Display();
-        int cx = d.width() / 2;
-        d.fillScreen(_pcol(8, 6, 20));
-        d.setTextDatum(top_center);
-        d.setTextSize(2); d.setTextColor(_pcol(200, 130, 255), _pcol(8, 6, 20));
-        d.drawString("WiFi Setup", cx, 14);
-        d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
-        d.drawString("On your phone, join WiFi:", cx, 56);
-        d.setTextSize(2); d.setTextColor(_pcol(150, 240, 170), _pcol(8, 6, 20));
-        d.drawString(SC_DEVICE_LABEL "-Setup", cx, 80);
-        d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
-        d.drawString("then open in a browser:", cx, 124);
-        d.setTextSize(2); d.setTextColor(_pcol(150, 210, 255), _pcol(8, 6, 20));
-        d.drawString("192.168.4.1", cx, 148);
-        d.setTextSize(1); d.setTextColor(_pcol(150, 140, 190), _pcol(8, 6, 20));
-        d.drawString("Enter your WiFi name + key", cx, 198);
-    }
+    _drawPortalCard();
 
     while (true) {
         M5StackChan.update();      // servos/touch stay alive
         dns.processNextRequest();
         server.handleClient();
+
+        // Tap the footer to enter WiFi on the device instead of via the phone.
+        // The AP and web server are deliberately LEFT UP: tearing them down and
+        // rebuilding them to come back from a cancelled keyboard is three more
+        // things to get wrong, and the only cost of leaving them is that the
+        // phone portal is unresponsive while somebody is typing here — which is
+        // exactly when nobody is using it.
+        {
+            auto& d = M5StackChan.Display();
+            int16_t tx = 0, ty = 0;
+            if (d.getTouch(&tx, &ty) &&
+                ty >= PORTAL_BTN_Y && ty < PORTAL_BTN_Y + PORTAL_BTN_H) {
+                _wsDrainTouch();                  // don't let this tap fall into the keyboard
+                if (_wsEditSlot(0)) {
+                    // Saved. Restart rather than trying to join from inside the
+                    // portal — same ending as the phone form's /save, so both
+                    // routes leave the device in one state instead of two.
+                    Serial.println("[wifi] slot 1 set on-device — restarting");
+                    ESP.restart();
+                }
+                _drawPortalCard();                // cancelled — put the card back
+                _wsDrainTouch();
+            }
+        }
         delay(5);                  // NO face.update() — keep the static setup screen up
     }
 }
