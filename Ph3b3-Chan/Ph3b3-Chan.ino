@@ -1147,6 +1147,16 @@ static const int      WS_ROW_H   = 38;
 static const int      WS_FOOT_Y  = 172;
 static const int      WS_FOOT_H  = 30;
 static const uint32_t WS_HOLD_MS = 900;    // hold-to-clear duration
+
+// Footer splits in two: phone portal on the left, wipe-all on the right. Wiping
+// every slot is what you want when the house WiFi changed and all three saved
+// networks are now wrong — the state that stranded two units today.
+//
+// Tap, then confirm. One confirmation because this is the last way onto the
+// network, and a stray thumb should not strand a device that then cannot tell
+// you it did. Red so it never reads as another navigation button.
+static const int WS_WIPE_W   = 96;    // right-hand footer button width
+static const int WS_FOOT_GAP = 8;
 static const int      WS_SWIPE   = 70;     // right-to-left exit threshold
 
 // Centred status card. line2 optional (pass "" to omit).
@@ -1216,6 +1226,67 @@ static void _wsDrawRow(int i, const String& ssid, bool active, float holdFrac) {
     }
 }
 
+// Two footer buttons. Left = phone portal (unchanged). Right = wipe all.
+static void _wsDrawFooter() {
+    auto& d = M5StackChan.Display();
+    const int w  = d.width();
+    const int lw = w - 16 - WS_WIPE_W - WS_FOOT_GAP;      // left button width
+    const int rx = w - 8 - WS_WIPE_W;                      // right button x
+
+    d.fillRoundRect(8, WS_FOOT_Y, lw, WS_FOOT_H, 6, _pcol(26, 16, 58));
+    d.drawRoundRect(8, WS_FOOT_Y, lw, WS_FOOT_H, 6, _pcol(90, 55, 165));
+    d.setTextDatum(middle_center);
+    d.setTextColor(_pcol(150, 210, 255), _pcol(26, 16, 58));
+    d.drawString("Phone setup", 8 + lw / 2, WS_FOOT_Y + WS_FOOT_H / 2);
+
+    d.fillRoundRect(rx, WS_FOOT_Y, WS_WIPE_W, WS_FOOT_H, 6, _pcol(70, 18, 30));
+    d.drawRoundRect(rx, WS_FOOT_Y, WS_WIPE_W, WS_FOOT_H, 6, _pcol(200, 70, 80));
+    d.setTextColor(_pcol(255, 170, 170), _pcol(70, 18, 30));
+    d.drawString("Wipe all", rx + WS_WIPE_W / 2, WS_FOOT_Y + WS_FOOT_H / 2);
+    d.setTextDatum(top_center);
+}
+
+// Confirm screen for the wipe. Two big targets; anything else cancels.
+// Returns true only on an explicit Yes.
+static bool _wsConfirmWipe() {
+    auto& d = M5StackChan.Display();
+    const int w = d.width(), h = d.height();
+    _wsDrainTouch();
+    d.fillScreen(_pcol(8, 6, 20));
+    d.setTextDatum(top_center);
+    d.setTextSize(2); d.setTextColor(_pcol(255, 170, 170), _pcol(8, 6, 20));
+    d.drawString("Wipe all WiFi?", w / 2, 22);
+    d.setTextSize(1); d.setTextColor(_pcol(200, 185, 235), _pcol(8, 6, 20));
+    d.drawString("Forgets all saved networks.", w / 2, 58);
+    d.drawString("You can re-enter one on this screen.", w / 2, 74);
+
+    const int by = 120, bh = 60, bw = (w - 40) / 2;
+    d.fillRoundRect(16, by, bw, bh, 8, _pcol(70, 18, 30));
+    d.drawRoundRect(16, by, bw, bh, 8, _pcol(200, 70, 80));
+    d.fillRoundRect(w - 16 - bw, by, bw, bh, 8, _pcol(26, 16, 58));
+    d.drawRoundRect(w - 16 - bw, by, bw, bh, 8, _pcol(90, 55, 165));
+    d.setTextDatum(middle_center);
+    d.setTextSize(2);
+    d.setTextColor(_pcol(255, 190, 190), _pcol(70, 18, 30));
+    d.drawString("Wipe", 16 + bw / 2, by + bh / 2);
+    d.setTextColor(_pcol(190, 210, 255), _pcol(26, 16, 58));
+    d.drawString("Cancel", w - 16 - bw / 2, by + bh / 2);
+    d.setTextDatum(top_center); d.setTextSize(1);
+
+    for (;;) {
+        M5StackChan.update();
+        powerCheck();
+        int16_t tx = 0, ty = 0;
+        if (d.getTouch(&tx, &ty)) {
+            bool inRow = (ty >= by && ty < by + bh);
+            _wsDrainTouch();
+            if (inRow && tx < w / 2) return true;    // left = Wipe
+            return false;                            // right, or anywhere else = Cancel
+        }
+        delay(8);
+    }
+}
+
 static void _wsDrawList(String ssids[], const String& conn, int holdRow, float holdFrac) {
     auto& d = M5StackChan.Display();
     const int w = d.width();
@@ -1237,12 +1308,7 @@ static void _wsDrawList(String ssids[], const String& conn, int holdRow, float h
         _wsDrawRow(i, ssids[i], conn.length() && ssids[i] == conn,
                    i == holdRow ? holdFrac : 0.0f);
 
-    // Footer: the phone portal is still the only way to edit the server record.
-    d.fillRoundRect(8, WS_FOOT_Y, w - 16, WS_FOOT_H, 6, _pcol(26, 16, 58));
-    d.drawRoundRect(8, WS_FOOT_Y, w - 16, WS_FOOT_H, 6, _pcol(90, 55, 165));
-    d.setTextDatum(middle_center);
-    d.setTextColor(_pcol(150, 210, 255), _pcol(26, 16, 58));
-    d.drawString("Phone setup (server + WiFi)", w / 2, WS_FOOT_Y + WS_FOOT_H / 2);
+    _wsDrawFooter();
 
     d.setTextDatum(top_center);
     d.setTextColor(_pcol(120, 110, 160), _pcol(8, 6, 20));
@@ -1378,7 +1444,8 @@ void launchWifiSlots() {
             if (ty >= WS_ROW_Y0 && ty < WS_ROW_Y0 + SC_MAX_NETS * WS_ROW_H)
                 downRow = (ty - WS_ROW_Y0) / WS_ROW_H;
             else if (ty >= WS_FOOT_Y && ty < WS_FOOT_Y + WS_FOOT_H)
-                downRow = -1;
+                downRow = (tx >= d.width() - 8 - WS_WIPE_W) ? -3   // right = wipe all
+                                                            : -1;  // left  = phone portal
         } else if (touching) {                            // held
             lastX = tx; lastY = ty;
             bool moved = abs(lastX - downX) > 14 || abs(lastY - downY) > 14;
@@ -1408,6 +1475,19 @@ void launchWifiSlots() {
             if (dx < -WS_SWIPE && abs(dy) < 55) return;   // right-to-left → back to Settings
             if (abs(dx) < 14 && abs(dy) < 14) {
                 if (row == -1) { _runPortal(); return; }  // never returns (reboots on save)
+                if (row == -3) {                          // wipe all, after confirming
+                    if (_wsConfirmWipe()) {
+                        for (int i = 0; i < SC_MAX_NETS; i++) _clearSlot(i);
+                        Serial.println("[wifi] all slots wiped on-device");
+                        // Deliberately NOT rebooting and NOT disconnecting: the
+                        // live link stays up so this screen is still usable, and
+                        // an empty table takes effect at the next boot. Say so,
+                        // or "wiped" while still showing "on <ssid>" reads as a
+                        // button that did nothing.
+                        _wsMsg("Wiped", "all slots - add one below", _pcol(255, 150, 150), 1400);
+                    }
+                    _wsDrainTouch(); dirty = true;
+                }
                 if (row >= 0)  { _wsEditSlot(row); _wsDrainTouch(); dirty = true; }
             } else {
                 dirty = true;                             // a stray drag smudged a row
