@@ -327,6 +327,64 @@ static int _healthCheck() {
     return code;                     // 2xx online; 401/403 denied; <0 no route
 }
 
+// ── Emotion ──────────────────────────────────────────────────────────────────
+// GET /emotion and wear what it says. Nyx holds the state; this device is a
+// display for it and never decides one for itself — so there is nothing to
+// persist here, and a reboot simply asks again.
+//
+// Deliberately NOT folded into /health. That endpoint answers mid-startup
+// precisely because it touches nothing, and the status word depends on it; a
+// face detail must not be able to make the health probe slower or failable.
+//
+// Same blocking-TLS discipline as the Argus heartbeat: this runs from loop(),
+// so it is SKIPPED while capturing rather than deferred. A stale face is a
+// cosmetic fault; a hole in a recording is not.
+static uint32_t sLastEmotion = 0;
+#define EMOTION_POLL_MS  20000UL       // 20 s — matches the health re-probe cadence
+
+static void _fetchEmotion() {
+    if (WiFi.status() != WL_CONNECTED) return;
+    WiFiClientSecure tls;
+    tls.setInsecure();                 // LAN mkcert self-signed cert
+    tls.setTimeout(3000);
+    HTTPClient http;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/emotion", true)) return;
+    http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
+    int code = http.GET();
+    if (code < 200 || code >= 300) {   // unreachable or refused: keep the last look
+        http.end();                    // NOT clearEmotion() — a dropped poll is not
+        return;                        // a decision that she now feels nothing
+    }
+
+    // Filter to the device block. The full response carries the whole selector
+    // table for the panel, which is far more than this device should parse on a
+    // 20 s loop.
+    JsonDocument filter;
+    filter["device"]["emotion"] = true;
+    filter["device"]["dio"]     = true;
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, http.getStream(),
+                                               DeserializationOption::Filter(filter));
+    http.end();
+    if (err) return;
+
+    JsonObject dev = doc["device"];
+    const char* emo = dev["emotion"];
+    JsonObject dio  = dev["dio"];
+    // "none" (or a null dio block) is a real answer meaning no emotion, and it
+    // must clear a previously worn one — otherwise turning the selector off
+    // leaves her stuck wearing whatever she had last.
+    if (!emo || !strcmp(emo, "none") || dio.isNull()) { face.clearEmotion(); return; }
+
+    face.setEmotion(dio["bright"] | 1.0f,
+                    dio["mouth"]  | 0.0f,
+                    dio["eyelid"] | 0.0f,
+                    dio["blush"]  | false);
+}
+
 // ── Clock ────────────────────────────────────────────────────────────────────
 // NOTHING else on this device ever sets the RTC, so it holds whatever it was last
 // left on — in practice UTC, while Nyx runs local time. That is a silent four-hour
@@ -1267,6 +1325,14 @@ static void wifiSupervisorTick() {
         if (!capturing && sSyncDone && !sHealthOnline && millis() - sLastHealth > 20000) {
             sLastHealth = millis();
             _refreshHealthStatus();
+        }
+        // Emotion, only while ONLINE — the opposite gate to the health re-probe
+        // above, and for the same reason it stops once healthy: there is no point
+        // asking a server we already know we cannot reach, and every attempt is a
+        // 3 s stall in loop().
+        if (!capturing && sSyncDone && sHealthOnline && millis() - sLastEmotion > EMOTION_POLL_MS) {
+            sLastEmotion = millis();
+            _fetchEmotion();
         }
         return;
     }
