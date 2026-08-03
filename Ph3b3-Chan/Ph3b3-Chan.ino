@@ -215,6 +215,30 @@ static void _loadServer() {
     gSrvPass = sPrefs.getString(SRV_PASS_KEY, SC_PH3B3_PASS);
     sPrefs.end();
     if (!seeded) _saveServer(SC_PH3B3_HOST, SC_PH3B3_PORT, SC_PH3B3_USER, SC_PH3B3_PASS);
+
+    // One-shot credential re-seed. Build with -DSC_FORCE_PASS_RESEED=1, flash,
+    // boot once, then flash again without it.
+    //
+    // Why this exists: NVS is seeded from the baked values on FIRST boot only,
+    // and from then on it wins. So a device that was ever flashed with the wrong
+    // key keeps sending it forever — reflashing with the right key changes
+    // nothing, because the baked value is never consulted again. Pan sat on
+    // another unit's credential through three correct rebuilds for exactly this
+    // reason, and the failure looked like a dead microphone: she captured audio
+    // fine, POSTed it, and was refused at /transcribe.
+    //
+    // Password ONLY. Host and port are deliberately left alone: the baked host
+    // may be stale or a documentation placeholder, and rewriting it would strand
+    // a device that is currently reaching the server perfectly well.
+#ifdef SC_FORCE_PASS_RESEED
+    {
+        sPrefs.begin(NVS_NS, false);
+        sPrefs.putString(SRV_PASS_KEY, SC_PH3B3_PASS);
+        sPrefs.end();
+        gSrvPass = SC_PH3B3_PASS;
+        Serial.println("[srv] FORCED password re-seed from the baked key");
+    }
+#endif
     Serial.printf("[srv] target %s:%d\n", gSrvHost.c_str(), gSrvPort);
 }
 
