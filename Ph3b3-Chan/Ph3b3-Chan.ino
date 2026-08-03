@@ -805,8 +805,13 @@ static uint16_t _pcol(uint8_t r, uint8_t g, uint8_t b) {
 static bool _wsEditSlot(int i);
 static void _wsDrainTouch();
 
-static const int PORTAL_BTN_Y = 208;
-static const int PORTAL_BTN_H = 28;
+// Big and violet, not a footer strip. Both routes are offered on one screen and
+// the on-device one has to look like an equal option rather than a footnote —
+// somebody standing in front of a device that says "join this AP on your phone"
+// will do that, and keep doing it, unless the alternative is impossible to miss.
+// A 56px target is also the one you can hit without aiming.
+static const int PORTAL_BTN_Y = 146;
+static const int PORTAL_BTN_H = 56;
 
 // Drawn once on entry, and again if the on-device editor is cancelled — the
 // keyboard overwrites the whole screen, so coming back has to repaint it.
@@ -816,26 +821,39 @@ static void _drawPortalCard() {
     d.fillScreen(_pcol(8, 6, 20));
     d.setTextDatum(top_center);
     d.setTextSize(2); d.setTextColor(_pcol(200, 130, 255), _pcol(8, 6, 20));
-    d.drawString("WiFi Setup", cx, 14);
-    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
-    d.drawString("On your phone, join WiFi:", cx, 56);
-    d.setTextSize(2); d.setTextColor(_pcol(150, 240, 170), _pcol(8, 6, 20));
-    d.drawString(SC_DEVICE_LABEL "-Setup", cx, 80);
-    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
-    d.drawString("then open in a browser:", cx, 124);
-    d.setTextSize(2); d.setTextColor(_pcol(150, 210, 255), _pcol(8, 6, 20));
-    d.drawString("192.168.4.1", cx, 148);
-    d.setTextSize(1); d.setTextColor(_pcol(150, 140, 190), _pcol(8, 6, 20));
-    d.drawString("Enter your WiFi name + key", cx, 186);
+    d.drawString("WiFi Setup", cx, 8);
 
-    // Same footer-button styling as the slot list, so the two onboarding screens
-    // read as one thing rather than two.
-    d.fillRoundRect(8, PORTAL_BTN_Y, d.width() - 16, PORTAL_BTN_H, 6, _pcol(26, 16, 58));
-    d.drawRoundRect(8, PORTAL_BTN_Y, d.width() - 16, PORTAL_BTN_H, 6, _pcol(90, 55, 165));
+    // Route one: the phone. Kept in full — it is still the only surface that can
+    // edit the server host/port, so it is not being demoted, just given company.
+    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
+    d.drawString("On your phone, join WiFi:", cx, 36);
+    d.setTextSize(2); d.setTextColor(_pcol(150, 240, 170), _pcol(8, 6, 20));
+    d.drawString(SC_DEVICE_LABEL "-Setup", cx, 50);
+    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
+    d.drawString("then browse to:", cx, 76);
+    d.setTextSize(2); d.setTextColor(_pcol(150, 210, 255), _pcol(8, 6, 20));
+    d.drawString("192.168.4.1", cx, 92);
+
+    // Say "or" out loud. Two routes on one screen with nothing between them
+    // reads as a set of steps to follow in order, which is the opposite of what
+    // this screen means.
+    d.setTextSize(1); d.setTextColor(_pcol(120, 110, 160), _pcol(8, 6, 20));
+    d.drawString("- or -", cx, 124);
+
+    // Route two: right here. Violet, full width, 56px tall — an equal option
+    // rather than a footnote.
+    const int bx = 16, bw = d.width() - 32;
+    d.fillRoundRect(bx, PORTAL_BTN_Y, bw, PORTAL_BTN_H, 10, _pcol(124, 58, 205));
+    d.drawRoundRect(bx, PORTAL_BTN_Y, bw, PORTAL_BTN_H, 10, _pcol(190, 145, 255));
+    d.drawRoundRect(bx + 1, PORTAL_BTN_Y + 1, bw - 2, PORTAL_BTN_H - 2, 9,
+                    _pcol(190, 145, 255));   // 2px edge so it reads as raised
     d.setTextDatum(middle_center);
-    d.setTextSize(1); d.setTextColor(_pcol(150, 240, 170), _pcol(26, 16, 58));
-    d.drawString("No phone? Enter WiFi here", cx, PORTAL_BTN_Y + PORTAL_BTN_H / 2);
+    d.setTextSize(2); d.setTextColor(_pcol(255, 250, 255), _pcol(124, 58, 205));
+    d.drawString("Enter WiFi here", cx, PORTAL_BTN_Y + PORTAL_BTN_H / 2);
+
     d.setTextDatum(top_center);
+    d.setTextSize(1); d.setTextColor(_pcol(150, 140, 190), _pcol(8, 6, 20));
+    d.drawString("no phone needed - type it on this screen", cx, PORTAL_BTN_Y + PORTAL_BTN_H + 10);
 }
 
 
