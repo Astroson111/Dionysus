@@ -57,6 +57,27 @@ curl -k -u <user>:<pass> https://<your-server-ip>:7331/health
 
 ---
 
+## The short way
+
+```bash
+git clone https://github.com/Astroson111/Dionysus
+cd Dionysus
+cp Ph3b3-Chan/secrets.example.h Ph3b3-Chan/secrets.h   # fill in your server
+./flash.sh
+```
+
+`flash.sh` installs the toolchain if it's missing, reads the MAC off the board
+and shows it to you before writing, builds, checks the binary is the right size
+*and* carries the right identity, then flashes NVS-safely. Skip to
+[First boot](#4-first-boot--get-her-on-wifi).
+
+`./flash.sh --build-only` compiles without touching a device.
+`./flash.sh --help` lists the rest.
+
+Steps 1–3 below are the same thing by hand, if you'd rather see every command.
+
+---
+
 ## 1. Your credentials
 
 ```bash
@@ -80,11 +101,18 @@ her to a new server.
 ## 2. Build
 
 ```bash
-arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 Ph3b3-Chan
+arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 \
+  --output-dir Ph3b3-Chan/build-dio Ph3b3-Chan
 ```
 
-A correct build is **~1.49 MB**. If you get roughly 1.0 MB, something built the
+A correct build is **~1.5 MB**. If you get roughly 1.0 MB, something built the
 wrong target — see [Never PlatformIO](README.md#landmines-dont-trip).
+
+> **Build to a named directory and flash from that one.** `arduino-cli` also
+> writes `Ph3b3-Chan/build/` and ignores `--output-dir` when it does, so after
+> building a *second* unit that directory holds the second unit's binary under
+> a neutral name. Flash from `build/` and you put the wrong identity on the
+> wrong robot. `flash.sh` deletes it after every build for this reason.
 
 ## 3. Flash
 
@@ -103,7 +131,7 @@ settings survive:
 ```bash
 esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash \
   0xe000  ~/.arduino15/packages/m5stack/hardware/esp32/<ver>/tools/partitions/boot_app0.bin \
-  0x10000 Ph3b3-Chan/build/Ph3b3-Chan.ino.bin
+  0x10000 Ph3b3-Chan/build-dio/Ph3b3-Chan.ino.bin
 ```
 
 ## 4. First boot — get her on WiFi

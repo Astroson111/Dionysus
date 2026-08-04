@@ -182,14 +182,59 @@ wrong-target signature is what matters).
 # one-time: copy and fill in your WiFi + Ph3b3-server creds
 cp Ph3b3-Chan/secrets.example.h Ph3b3-Chan/secrets.h   # then edit it
 
-# build
-arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 Ph3b3-Chan
+./flash.sh                    # toolchain, MAC check, build, verify, write
+./flash.sh --build-only       # compile only, no device needed
+./flash.sh --device pan       # a second unit, with its own identity
+```
+
+`flash.sh` does everything below and adds the checks that hand-flashing skips:
+it reads the MAC off the board before it builds, confirms the compiled image
+carries the identity you asked for, and refuses a ~1.0 MB wrong-target binary.
+
+By hand:
+
+```bash
+# build to a NAMED directory — see the warning below
+arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 \
+  --output-dir Ph3b3-Chan/build-dio Ph3b3-Chan
 
 # flash (NVS-safe: app @ 0x10000 + boot_app0 @ 0xe000, preserves saved WiFi/creds)
 esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash \
   0xe000  ~/.arduino15/packages/m5stack/hardware/esp32/<ver>/tools/partitions/boot_app0.bin \
-  0x10000 Ph3b3-Chan/build/Ph3b3-Chan.ino.bin
+  0x10000 Ph3b3-Chan/build-dio/Ph3b3-Chan.ino.bin
 ```
+
+### A second unit
+
+Identity is compiled in. `SC_DEVICE_NAME` is what the server keys device auth,
+capture filenames and Mnemosyne rows off, so two units sharing one name fight
+over the same host record and file each other's conversations.
+
+```bash
+cp units.example.conf units.conf     # add each unit's MAC (gitignored)
+./flash.sh --device pan
+```
+
+By hand, the identity is three build flags — **double quotes**, since single
+quotes leave literal backslashes and the build fails:
+
+```bash
+arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 \
+  --build-property "compiler.cpp.extra_flags=-DSC_DEVICE_NAME=\"pan\" -DSC_DEVICE_LABEL=\"Pan\" -DARGUS_FW_HASH=\"pan-pwrhold1\"" \
+  --output-dir Ph3b3-Chan/build-pan Ph3b3-Chan
+```
+
+> **Build to a named directory and flash from that one.** `arduino-cli` writes
+> `Ph3b3-Chan/build/` as well and ignores `--output-dir` when it does — so after
+> a Pan build, `build/` holds a **Pan** binary under a neutral name. Flash from
+> there and Pan's identity lands on Dio. Confirmed by reading the image back,
+> not theorised. `flash.sh` deletes that directory after every build, and never
+> flashes from it.
+>
+> Check any binary you are about to write by hand:
+> ```bash
+> strings <binary> | grep -E '^[A-Za-z0-9_]+-Setup$'    # Dio-Setup or Pan-Setup
+> ```
 
 **Verify the device before flashing.** Dio's USB serial is silent (USB-Serial-JTAG) and its
 splash reads "Ph3b3", so it can be confused with the Iris combadge — confirm the MAC first:
@@ -199,6 +244,9 @@ esptool --port /dev/ttyACM0 read-mac     # note YOUR unit's MAC and check it eve
 
 ## Landmines (don't trip)
 - **`arduino-cli` only** — never `pio run` (wrong 1.0 MB binary).
+- **Never flash from `Ph3b3-Chan/build/`** — `arduino-cli` overwrites it on every
+  build regardless of `--output-dir`, so it holds whichever unit you built last.
+  Build to `build-<device>/` and flash from there, or just use `flash.sh`.
 - **Never `SPI.begin(36,35,37,-1)`** — GPIO35 is M5GFX's DC pin; it kills the display bus.
   `SD.begin(4, SPI, 20000000)` works without it.
 - **VAD `VAD_SILENCE_MS = 700`** is demo-tuned — don't retune it casually.
