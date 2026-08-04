@@ -111,6 +111,29 @@ class Ph3b3Face {
   // only — no state change, no capture, no network.
   void petTouch() { _petUntilMs = millis() + PET_HOLD_MS; }
 
+  // ── Emotional state (from Nyx, GET /emotion) ────────────────────────────────
+  // An OVERLAY, not a state. The State enum says what she is DOING —
+  // connecting, listening, thinking — and must keep saying it: a face that
+  // stops showing "listening" because she feels tired is a face that has
+  // stopped being useful. So emotion modulates how the current state LOOKS
+  // and never replaces it.
+  //
+  // Axes match the server's contract (modules/emotions.py), already clamped
+  // there; clamped again here because firmware should not trust a wire.
+  //   bright  0..1   overall face brightness
+  //   mouth  -1..1   frown … flat … smile
+  //   eyelid  0..1   wide open … heavy
+  //   blush   bool
+  void setEmotion(float bright, float mouth, float eyelid, bool blush) {
+    _emoBright = constrain(bright,  0.0f, 1.0f);
+    _emoMouth  = constrain(mouth,  -1.0f, 1.0f);
+    _emoEyelid = constrain(eyelid,  0.0f, 1.0f);
+    _emoBlush  = blush;
+    _emoOn     = true;
+  }
+  void clearEmotion() { _emoOn = false; }
+  bool hasEmotion() const { return _emoOn; }
+
   void setGaze(float yaw, float pitch) {
     _gazeYaw    = constrain(yaw,   -1.0f, 1.0f);
     _gazePitch  = constrain(pitch, -1.0f, 1.0f);
@@ -294,6 +317,15 @@ class Ph3b3Face {
   float    lastLevel  = 0;
   static constexpr uint32_t PET_HOLD_MS = 1400;   // smile lingers this long after the last pet, then eases to neutral
   uint32_t _petUntilMs = 0;                        // millis() the pet smile holds until (0 = never petted)
+
+  // Emotion overlay. Defaults are the no-emotion identity: _emoOn false means
+  // render() takes exactly the path it took before this existed, so a device
+  // that never reaches the server looks precisely as it always did.
+  bool  _emoOn     = false;
+  float _emoBright = 1.0f;
+  float _emoMouth  = 0.0f;
+  float _emoEyelid = 0.0f;
+  bool  _emoBlush  = false;
   String   statusLine;
   bool _showStatus           = true;
   bool _showCrescentTab      = false;
@@ -359,6 +391,37 @@ class Ph3b3Face {
       case FOCUSED:    faceBright = 0.9f;  mouthRY = MBASE * 0.55f;               break;
     }
 
+    // ── Emotion overlay — modulates the state, never replaces it ───────────────
+    // Applied AFTER the per-state params above and BEFORE the pet response
+    // below, which is the correct order for both: emotion colours whatever she
+    // is doing, and a head-pat still comforts her out of it. Being petted while
+    // she wears `grief` should reach her, exactly as it already does over ERROR.
+    float emoLid = 0.0f;
+    if (_emoOn) {
+      faceBright *= _emoBright;
+
+      // Mouth only where nothing else is driving it. SPEAKING and LISTENING
+      // animate mouthRY from the live audio level, and an emotion that fought
+      // that would make her look like she is chewing while she talks.
+      if (state != SPEAKING && state != LISTENING) {
+        if (_emoMouth < -0.05f) {
+          frown = true;  flatMouth = false;
+          mouthRY = MBASE * (0.35f + 0.45f * -_emoMouth);
+        } else if (_emoMouth > 0.05f) {
+          frown = false; flatMouth = false;
+          mouthRY = MBASE * (0.50f + 0.90f * _emoMouth);
+        } else {
+          frown = false; flatMouth = true;
+        }
+      }
+
+      // Heavy lids read as tired or downcast. Never applied while LISTENING —
+      // eyes wide open is that state's whole visual signature, and drooping
+      // them would make her look like she has stopped paying attention at the
+      // exact moment she started.
+      if (state != LISTENING) emoLid = _emoEyelid * (float)ELID_RY * 1.15f;
+    }
+
     // ── Pet response: warm smile + happy-eye squint while/after a head-pat ──────
     // Over IDLE/FOCUSED, and — deliberately — over ERROR: a head-pat while she wears
     // the blue "bad-news" frown comforts her OUT of it (frown → warm smile, and she
@@ -404,9 +467,10 @@ class Ph3b3Face {
     canvas.fillSmoothCircle(REX + gx, ey + 1 + gy, EIR, cEye);
 
     // Thick dark anime eyelid across top of sclera
-    int elidY = ey - ESY + ELID_OFF;
-    canvas.fillEllipse(LEX, elidY, ESX + 2, ELID_RY, cFace);
-    canvas.fillEllipse(REX, elidY, ESX + 2, ELID_RY, cFace);
+    int elidY  = ey - ESY + ELID_OFF;
+    int lidRY  = ELID_RY + (int)(emoLid + 0.5f);   // emotion can only ADD droop
+    canvas.fillEllipse(LEX, elidY, ESX + 2, lidRY, cFace);
+    canvas.fillEllipse(REX, elidY, ESX + 2, lidRY, cFace);
 
 
     // 5 — blink: face-colour rect drops from eye top
@@ -430,7 +494,10 @@ class Ph3b3Face {
     }
 
     // 7 — blush dots on cheeks
-    if (!frown && !flatMouth) {
+    // Emotion can add blush to an otherwise flat face (tender, joy), but never
+    // to a frowning one — blushing while she frowns reads as embarrassment
+    // rather than warmth, which is not what any of these states mean.
+    if ((!frown && !flatMouth) || (_emoOn && _emoBlush && !frown)) {
       uint16_t cBl  = dimC(C_BLUSH, faceBright * 0.55f);
       int      blY  = MTHY - (int)(8 * (float)FCR / 57.0f) + oy;
       canvas.fillSmoothCircle(FCX - BLSH_OFF, blY, BLSH_R, cBl);

@@ -264,7 +264,7 @@ private:
         String req = String("GET /vad/stream HTTP/1.1\r\nHost: ") + gSrvHost + ":" + String(gSrvPort) +
             "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + (char*)key +
             "\r\nSec-WebSocket-Version: 13\r\nAuthorization: Basic " + (char*)au +
-            "\r\nX-Ph3b3-Device: stackchan\r\n\r\n";
+            "\r\nX-Ph3b3-Device: " SC_DEVICE_NAME "\r\n\r\n";
         cli.print(req);
         String line = cli.readStringUntil('\n');            // status line
         bool ok = line.indexOf("101") >= 0;

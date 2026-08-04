@@ -1,4 +1,5 @@
 #pragma once
+#include "PowerOff.h"
 #include "AppBase.h"
 #include "SettingsStore.h"
 #include <M5StackChan.h>
@@ -114,11 +115,22 @@ public:
     // Soft one-shot purr on a pet. Guarded: never over TTS/any playback. Caller must
     // also confirm micIdle() so we don't grab the I2S bus from an active mic.
     void purr() {
+        if (gPetSoundIdx <= 0) return;                // Settings → Pet Sound = Off
         if (M5.Speaker.isPlaying(0)) return;          // never stomp TTS or any audio
-        if (!_purrReady) { _genPurr(); _purrReady = true; }
+        // One buffer, refilled only when the chosen sound actually changes — a pet
+        // must not pay for a 4480-sample synthesis on every touch.
+        if (!_purrReady || _petBuilt != gPetSoundIdx) {
+            switch (gPetSoundIdx) {
+                case 2:  _genBark();  break;
+                case 3:  _genChirp(); break;
+                default: _genPurr();  break;
+            }
+            _petBuilt  = gPetSoundIdx;
+            _purrReady = true;
+        }
         if (!M5.Speaker.isEnabled()) M5.Speaker.begin();
         M5.Speaker.setVolume(gSpeakerVolume);         // match the system volume (was unset → silent)
-        M5.Speaker.playRaw(_purrBuf, PURR_SAMPLES, PURR_RATE, false, 1, 0);   // non-blocking
+        M5.Speaker.playRaw(_purrBuf, _petLen, PURR_RATE, false, 1, 0);   // non-blocking
     }
 
     void update() override {
@@ -388,7 +400,14 @@ private:
     static constexpr int      JUNK_MIN_LEN          = 2;      // transcript chars below this → noise
     static constexpr int      PTT_RATE      = 16000;
     static constexpr int      PTT_MAX       = PTT_RATE * 12;  // 12s hard cap = 384 KB PSRAM (fixed-cap capture)
-    static constexpr int      CHUNK_SAMP    = 2048;           // ~93 ms @ 22050 Hz; larger = fewer gaps
+    // ~372 ms per buffer, 743 ms double-buffered. Was 2048 (93 ms / 186 ms), and
+    // 186 ms of headroom is less than a single WiFi retry: any hiccup longer than
+    // that and the speaker runs dry mid-word, which is the choppiness heard on
+    // long stories. Playback needs a sustained ~57 KB/s of base64 over TLS, so
+    // stalls are routine and the buffer has to absorb them rather than hope.
+    // Costs 32 KB of static DRAM instead of 8 KB — nothing against the CoreS3's
+    // 512 KB, and the capture path's 384 KB already lives in PSRAM.
+    static constexpr int      CHUNK_SAMP    = 8192;
     // Pet purr — a short soft warble synthesised once into _purrBuf, played on a pet
     // only when micIdle() (PH_IDLE) and the speaker is free.
     static constexpr int      PURR_RATE     = 16000;
@@ -451,8 +470,10 @@ private:
     WiFiClientSecure _tls;
     HTTPClient       _http;
     WiFiUDP          _dbgUdp;   // [DBG-STATE] fire-and-forget state telemetry to Nyx
-    int16_t          _purrBuf[PURR_SAMPLES];   // synthesised pet purr (lazy-filled)
+    int16_t          _purrBuf[PURR_SAMPLES];   // synthesised pet sound (lazy-filled)
     bool             _purrReady = false;
+    int              _petBuilt  = -1;          // which SET_PETSND_* is in the buffer
+    int              _petLen    = PURR_SAMPLES;// a bark is shorter than a purr
     bool             _dbgUdpReady = false;   // WiFiUDP must be begin()'d before it will send
 
     // ── Base64 helpers ────────────────────────────────────────────────────────
@@ -665,7 +686,7 @@ private:
         _http.begin(_tls, gSrvHost.c_str(), gSrvPort, "/transcribe", true);
         _http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
         _http.addHeader("Content-Type", "application/json");
-        _http.addHeader("X-Ph3b3-Device", "stackchan");
+        _http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
         // Heap profile for THIS turn, on the socket we already hold. reply= is from
         // the PREVIOUS turn's playback (0 on the first turn), which is the number
         // that matters: it's the headroom a second TLS context would have to fit in.
@@ -692,10 +713,15 @@ private:
             deserializeJson(doc, body);
             const char* t = doc["text"];
             if (t && *t) _heardText = String(t);
-            // Nyx routes vision intent server-side; "camera":"dio" means this
-            // utterance goes to HER own camera → run the native photo loop.
+            // Nyx routes vision intent server-side; the "camera" value names the
+            // unit whose OWN camera should run the native photo loop. Match this
+            // build's identity, not a hardcoded name — a second unit (Pan) must
+            // not key off Dio's. "dio" stays accepted as a legacy alias because
+            // the server still sends that literal to the default-named build, so
+            // an un-reflashed unit keeps working across the rollout.
             const char* cam = doc["camera"];
-            _visionTurn = (cam && strcmp(cam, "dio") == 0);
+            _visionTurn = (cam && (strcmp(cam, SC_DEVICE_NAME) == 0 ||
+                                   strcmp(cam, "dio") == 0));
         }
         _http.end();  // keeps _tls alive if server returned Connection: keep-alive
         Serial.printf("[talk] transcribe=%d heard='%s'\n", code, _heardText.c_str());
@@ -848,7 +874,45 @@ private:
     // tiny CoreS3 speaker's range, unlike a bass purr) with a ~32 Hz tremolo giving
     // it a trill/purr quality, under a short attack/release envelope. Phase is
     // integrated so the glide has no discontinuities. Filled once, then reused.
+    // A bark/chirp trims _petLen; _genPurr restores it to the full buffer.
+    // Bark: a fast noisy burst with a falling pitch. The CoreS3 speaker has no bass
+    // to speak of, so the "dog" quality has to come from the noise blended over the
+    // tone and the sharp 6 ms attack rather than from low frequencies.
+    void _genBark() {
+        _petLen = 2200;                                  // ~140 ms — short and sharp
+        const float dur = (float)_petLen / PURR_RATE;
+        float phase = 0.0f;
+        uint32_t rng = 0x2545F491;                       // fixed seed: same bark every time
+        for (int i = 0; i < _petLen; i++) {
+            float t   = (float)i / PURR_RATE;
+            float env = min(t / 0.006f, (dur - t) / 0.070f);   // 6ms attack, 70ms decay
+            env = env < 0.0f ? 0.0f : (env > 1.0f ? 1.0f : env);
+            env *= env;                                  // sharpen the tail into a bark, not a beep
+            float freq = 700.0f - 320.0f * (t / dur);    // falling pitch: 700 → 380 Hz
+            phase += 2.0f * M_PI * freq / PURR_RATE;
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;   // xorshift noise
+            float noise = ((int32_t)(rng & 0xFFFF) - 32768) / 32768.0f;
+            float v = 0.72f * sinf(phase) + 0.28f * noise;
+            _purrBuf[i] = (int16_t)(v * env * 16000.0f);
+        }
+    }
+
+    // Chirp: two quick upward blips — a bright acknowledgement with no animal in it.
+    void _genChirp() {
+        _petLen = 2560;                                  // ~160 ms
+        const float half = (float)_petLen / 2;
+        float phase = 0.0f;
+        for (int i = 0; i < _petLen; i++) {
+            float u    = fmodf((float)i, half) / half;   // 0..1 within each blip
+            float env  = sinf(M_PI * u);                 // smooth in and out, twice
+            float freq = 900.0f + 700.0f * u;
+            phase += 2.0f * M_PI * freq / PURR_RATE;
+            _purrBuf[i] = (int16_t)(sinf(phase) * env * 13000.0f);
+        }
+    }
+
     void _genPurr() {
+        _petLen = PURR_SAMPLES;
         const float dur = (float)PURR_SAMPLES / PURR_RATE;
         float phase = 0.0f;
         for (int i = 0; i < PURR_SAMPLES; i++) {
@@ -927,7 +991,7 @@ private:
         // "pending". Bounded — if it overruns we report what we have rather than
         // stalling her reply; a "pending" row is itself a finding.
         uint32_t t0 = millis();
-        while (!vadStream.sessionDone() && millis() - t0 < 500) delay(10);
+        while (!vadStream.sessionDone() && millis() - t0 < 500) { powerTick(); delay(10); }
         const bool  ok  = vadStream.streamOk();
         const char* why = vadStream.why();
         const uint32_t hf = vadStream.heapFree(), hm = vadStream.heapMax();
@@ -990,7 +1054,7 @@ private:
         _http.setTimeout(120000);
         _http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
         _http.addHeader("Content-Type", "application/json");
-        _http.addHeader("X-Ph3b3-Device", "stackchan");
+        _http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
         // Goodbye turn → tell Nyx so she judges the sign-off expression (server-driven
         // face reaction). She returns it in the manifest's "expression" field.
         if (_exitAfterTurn) _http.addHeader("X-Ph3b3-Farewell", "1");
@@ -1018,6 +1082,7 @@ private:
         uint8_t halfLo      = 0;
         bool  halfReady     = false;
         char  b4[4]; int b4pos = 0;
+        uint32_t wavRate    = 22050;  // read from each chunk's header, never assumed
         bool  keepGoing     = true;   // false at end of ONE chunk's audio field
         bool  abort         = false;  // barge-in / watchdog → stop the whole reply
         uint32_t speakSweepMs = 0;
@@ -1030,19 +1095,36 @@ private:
                 rms += s * s;
             }
             face.setSpeakingLevel(min(1.0f, sqrtf(rms / chunkPos) * 5.0f));
-            while (M5.Speaker.isPlaying(0) >= 2) delay(1);
+            while (M5.Speaker.isPlaying(0) >= 2) { powerTick(); delay(1); }
             if (abort) return;   // barge-in/watchdog only; gating on !keepGoing here
                                  // would drop every chunk's tail samples.
-            M5.Speaker.playRaw(pcmBuf[fillIdx], chunkPos, 22050, false, 1, 0);
+            M5.Speaker.playRaw(pcmBuf[fillIdx], chunkPos, wavRate, false, 1, 0);
             fillIdx ^= 1;
             chunkPos = 0;
         };
 
         auto pushByte = [&](uint8_t b) {
-            if (wavHdrSkipped++ < 44) return;     // skip this chunk's 44-byte WAV header
+            // Read the sample rate out of the header rather than assuming it.
+            // Bytes 24-27 of a canonical WAV hold it, little-endian. Hard-coding
+            // 22050 meant the server could never send anything cheaper: at
+            // 22050/16-bit/mono a ten-second chunk is ~574 KB of base64, roughly
+            // 57 KB/s sustained over TLS on an ESP32-S3. If the link cannot hold
+            // that she starves however deep the buffer is. Reading it here makes
+            // the rate a server-side decision that needs no further reflash.
+            if (wavHdrSkipped < 44) {
+                const int i = wavHdrSkipped++;
+                if (i == 24) wavRate  =  (uint32_t)b;
+                else if (i == 25) wavRate |= ((uint32_t)b) << 8;
+                else if (i == 26) wavRate |= ((uint32_t)b) << 16;
+                else if (i == 27) {
+                    wavRate |= ((uint32_t)b) << 24;
+                    if (wavRate < 8000 || wavRate > 48000) wavRate = 22050;  // sane fallback
+                }
+                return;
+            }
             if (!halfReady) { halfLo = b; halfReady = true; return; }
             if (chunkPos == 0) {
-                while (M5.Speaker.isPlaying(0) >= 2) delay(1);
+                while (M5.Speaker.isPlaying(0) >= 2) { powerTick(); delay(1); }
             }
             pcmBuf[fillIdx][chunkPos++] = (int16_t)((b << 8) | halfLo);
             halfReady = false;
@@ -1210,7 +1292,7 @@ private:
                 _http.setConnectTimeout(30000);
                 _http.setTimeout(60000);
                 _http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-                _http.addHeader("X-Ph3b3-Device", "stackchan");
+                _http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
                 int gc = _http.GET();
                 if (gc != HTTP_CODE_OK) {
                     Serial.printf("[chunk %d] GET code=%d — stopping\n", n, gc);
@@ -1233,6 +1315,7 @@ private:
             // Post-drain: let the last queued audio finish (barge-in still honoured).
             while (M5.Speaker.isPlaying(0)) {
                 M5.update();
+                powerCheck();   // M5.update() above already cleared the edge
                 int16_t tx2, ty2;
                 if (M5StackChan.Display().getTouch(&tx2, &ty2)) {
                     M5.Speaker.stop(0); M5.Speaker.end();

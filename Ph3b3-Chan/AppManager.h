@@ -27,6 +27,23 @@ public:
 
     int      activeIndex() const { return _idx; }
     int      count()       const { return _count; }
+
+    // ── Visible subset ───────────────────────────────────────────────────────
+    // Feature-gated apps stay registered (so indices never shift under NVS or a
+    // saved boot target) but drop out of the drawer. The menu walks the visible
+    // list; switchTo() still takes a real index, which visibleIndex() returns.
+    int visibleCount() const {
+        int n = 0;
+        for (int i = 0; i < _count; i++) if (!_apps[i]->hidden()) n++;
+        return n;
+    }
+    int visibleIndex(int nth) const {
+        for (int i = 0; i < _count; i++) {
+            if (_apps[i]->hidden()) continue;
+            if (nth-- == 0) return i;
+        }
+        return -1;
+    }
     AppBase* app(int i)    const { return (i >= 0 && i < _count) ? _apps[i] : nullptr; }
     AppBase* active()      const { return _count > 0 ? _apps[_idx] : nullptr; }
 

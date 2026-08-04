@@ -1,5 +1,7 @@
 #pragma once
 #include "AppBase.h"
+#include "AppManager.h"
+#include "BackButton.h"
 #include <M5StackChan.h>
 extern bool g_overlayOpen;
 #include <M5Unified.h>
@@ -88,6 +90,7 @@ public:
             _wasTouch = touching;
 
             if (tapped) {
+                if (bbHits(tx, ty)) { _stopPlayback(); appMgr.switchTo(0); return; }
                 if (_state == BROWSING) {
                     int H = M5StackChan.Display().height();  // 240
                     if (ty < H / 3) {
@@ -129,6 +132,9 @@ public:
     void draw() override {
         if (_state == PLAYING) _drawCurrentLyric();
         else                   _drawBrowser();
+        // Repainted every frame on purpose: Karaoke does not own the screen, so
+        // the face push would erase a button drawn only once.
+        if (!g_overlayOpen) bbDraw();
     }
 
     const char* name() const override { return "Karaoke"; }

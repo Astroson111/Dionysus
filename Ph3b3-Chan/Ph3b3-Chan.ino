@@ -34,6 +34,25 @@
 // ── Ph3b3 auth — credentials live in gitignored secrets.h ────────────────────
 #include "secrets.h"
 
+// ── Which unit this build is ─────────────────────────────────────────────────
+// Sent as X-Ph3b3-Device on every call. The server keys device auth, the Argus
+// contract, capture filenames and Mnemosyne rows off this one name, so two units
+// must never ship the same one — they'd fight over dio_host and file each other's
+// conversations. Default keeps Dio exactly as she was; build a second unit with
+//   arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 \
+//     --build-property "compiler.cpp.extra_flags=-DSC_DEVICE_NAME=\"pan\"" Ph3b3-Chan
+#ifndef SC_DEVICE_NAME
+#define SC_DEVICE_NAME "stackchan"
+#endif
+
+// Her human name — setup AP SSID, portal page, and the on-screen setup card.
+// Separate from SC_DEVICE_NAME on purpose: that one is a wire identifier the
+// server matches on, this one is branding a person reads. Two units on the same
+// bench must not both advertise "Dio-Setup" or you cannot tell whose AP is whose.
+#ifndef SC_DEVICE_LABEL
+#define SC_DEVICE_LABEL "Dio"
+#endif
+
 #define SC_FACE_BGR   // CoreS3 ILI9342 is BGR; swap R↔B so violet renders violet, not cyan
 
 #include <WiFi.h>
@@ -52,10 +71,12 @@
 #include "CrescentMenu.h"
 #include "SettingsStore.h"
 #include "TouchKeyboard.h"
+#include "PowerOff.h"
 #include "TalkApp.h"
 #include "NetworkApp.h"
 #include "KaraokeApp.h"
 #include "GhostApp.h"
+#include "DndApp.h"
 #include "SettingsApp.h"
 #include "CamServer.h"
 
@@ -129,12 +150,27 @@ static bool     sHealthOnline  = false;   // last /health probe reached the serv
 static uint32_t sLastHealth    = 0;       // millis() of the last /health probe
 static uint32_t sLastArgusHb   = 0;       // millis() of the last Argus heartbeat POST
 
+// Result of the last heartbeat POST. 0 = never attempted; negative = HTTPClient
+// transport error (-1 connection refused, -11 read timeout, …); otherwise the
+// HTTP status.
+//
+// Declared up here because the heartbeat cannot report its own failure — if the
+// POST is what breaks, nothing it writes arrives. So the code is carried out on
+// the NEXT /emotion GET instead, which is the one channel proven to reach Nyx
+// from this device. Same reasoning as the VAD diagnostic: on this unit USB
+// serial is silent, so a fault that only prints is a fault nobody sees.
+static int      sLastHbCode    = 0;
+
 // ── Argus fleet heartbeat ─────────────────────────────────────────────────────
 // Dio POSTs a tiny status JSON to Ph3b3's /argus/heartbeat every 60s, on the same
 // verified check-in path as her other calls (Basic auth + X-Ph3b3-Device:
-// stackchan). ARGUS_FW_HASH identifies this build for the panel's drift check.
+// SC_DEVICE_NAME). ARGUS_FW_HASH identifies this build for the panel's drift
+// check — override it alongside SC_DEVICE_NAME so each unit's drift is tracked
+// against its own build, not the other one's.
 #define ARGUS_HEARTBEAT_MS  60000UL         // 60 s between heartbeats
-#define ARGUS_FW_HASH       "dio-vadinst"     // VAD instrument: turn ring + retry, tap/cap separated
+#ifndef ARGUS_FW_HASH
+#define ARGUS_FW_HASH       "dio-pwrhold1"    // + power-off honoured through blocking waits (audio, keyboard, splash holds)
+#endif
 
 // ── Server target — ATOMIC NVS record (host+port+user+pass as ONE unit) ───────
 // Compile-time SC_PH3B3_* are the first-boot SEED only; runtime always reads NVS.
@@ -144,6 +180,20 @@ static const char SRV_HOST_KEY[] = "srv_host";
 static const char SRV_PORT_KEY[] = "srv_port";
 static const char SRV_USER_KEY[] = "srv_user";
 static const char SRV_PASS_KEY[] = "srv_pass";
+
+// A host field receives pasted URLs. Strip what a browser would tolerate and a
+// socket will not — scheme and path — so "https://nyx:7331/" cannot be stored as
+// a hostname. Used by BOTH the portal and the on-device editor, so the two
+// cannot drift apart on what counts as a valid address.
+static String _sanitizeHost(String h) {
+    h.trim();
+    int scheme = h.indexOf("://");           // "https://nyx" -> "nyx"
+    if (scheme >= 0) h = h.substring(scheme + 3);
+    int slash = h.indexOf('/');              // drop any path
+    if (slash >= 0) h = h.substring(0, slash);
+    h.trim();
+    return h;
+}
 
 static void _saveServer(const String& h, int p, const String& u, const String& pw) {
     // One transaction — all four fields together, never a partial record.
@@ -165,6 +215,30 @@ static void _loadServer() {
     gSrvPass = sPrefs.getString(SRV_PASS_KEY, SC_PH3B3_PASS);
     sPrefs.end();
     if (!seeded) _saveServer(SC_PH3B3_HOST, SC_PH3B3_PORT, SC_PH3B3_USER, SC_PH3B3_PASS);
+
+    // One-shot credential re-seed. Build with -DSC_FORCE_PASS_RESEED=1, flash,
+    // boot once, then flash again without it.
+    //
+    // Why this exists: NVS is seeded from the baked values on FIRST boot only,
+    // and from then on it wins. So a device that was ever flashed with the wrong
+    // key keeps sending it forever — reflashing with the right key changes
+    // nothing, because the baked value is never consulted again. Pan sat on
+    // another unit's credential through three correct rebuilds for exactly this
+    // reason, and the failure looked like a dead microphone: she captured audio
+    // fine, POSTed it, and was refused at /transcribe.
+    //
+    // Password ONLY. Host and port are deliberately left alone: the baked host
+    // may be stale or a documentation placeholder, and rewriting it would strand
+    // a device that is currently reaching the server perfectly well.
+#ifdef SC_FORCE_PASS_RESEED
+    {
+        sPrefs.begin(NVS_NS, false);
+        sPrefs.putString(SRV_PASS_KEY, SC_PH3B3_PASS);
+        sPrefs.end();
+        gSrvPass = SC_PH3B3_PASS;
+        Serial.println("[srv] FORCED password re-seed from the baked key");
+    }
+#endif
     Serial.printf("[srv] target %s:%d\n", gSrvHost.c_str(), gSrvPort);
 }
 
@@ -174,6 +248,10 @@ int   gLedColorIdx      = SET_LEDC_DEFAULT;
 int   gSpeakerVolume    = SET_VOL_LEVELS[SET_VOL_DEFAULT];
 int   gMicMagnification = SET_MIC_LEVELS[SET_MIC_DEFAULT];
 float gLedBrightness    = SET_LED_LEVELS[SET_LED_DEFAULT];
+bool  gGhostEnabled     = SET_GHOST_DEFAULT;   // Ghost Hunting visible in the drawer
+int   gPetColorIdx      = SET_PETC_DEFAULT;    // pet ring colour
+int   gPetSoundIdx      = SET_PETSND_DEFAULT;  // pet sound
+bool  gEvpAudio         = SET_EVPAUDIO_DEFAULT; // Ghost Hunting captures audio
 
 // Last head-pat time — stamped in _cueLeds() (LED path, already reads pet), read
 // by TalkApp's dead-air exit so petting counts as activity. Timestamp only; it
@@ -190,6 +268,13 @@ CamServer camServer;
 // function. Declared `extern bool camVisionCapture();` in TalkApp.h.
 bool camVisionCapture() { return camServer.captureDisplayPush(); }
 
+// Same bridge for Ghost Hunting's Live Capture photos. GhostApp.h is included
+// before CamServer.h too. Declared `extern size_t camCaptureToSd(const char*);`.
+size_t camCaptureToSd(const char* path) { return camServer.captureToSd(path); }
+
+// Live Capture viewfinder — same bridge reason as above.
+bool camPreviewToScreen() { return camServer.previewToScreen(); }
+
 static void _settingsApply() {
     gSpeakerVolume    = SET_VOL_LEVELS[gVolIdx];
     gMicMagnification = SET_MIC_LEVELS[gMicIdx];
@@ -202,11 +287,17 @@ void settingsLoad() {
     gMicIdx      = constrain((int)sPrefs.getInt("mic",  SET_MIC_DEFAULT),  0, 2);
     gLedIdx      = constrain((int)sPrefs.getInt("led",  SET_LED_DEFAULT),  0, 2);
     gLedColorIdx = constrain((int)sPrefs.getInt("ledc", SET_LEDC_DEFAULT), 0, SET_LEDC_N - 1);
+    gGhostEnabled = sPrefs.getBool("ghost", SET_GHOST_DEFAULT);
+    gPetColorIdx  = constrain((int)sPrefs.getInt("petc", SET_PETC_DEFAULT), 0, SET_LEDC_N - 1);
+    gPetSoundIdx  = constrain((int)sPrefs.getInt("petsnd", SET_PETSND_DEFAULT), 0, SET_PETSND_N - 1);
+    gEvpAudio     = sPrefs.getBool("evpaud", SET_EVPAUDIO_DEFAULT);
     sPrefs.end();
     _settingsApply();
-    Serial.printf("[settings] vol=%s mic=%s led=%s color=%s\n",
+    Serial.printf("[settings] vol=%s mic=%s led=%s color=%s ghost=%s\n",
                   SET_VOL_NAMES[gVolIdx], SET_MIC_NAMES[gMicIdx], SET_LED_NAMES[gLedIdx],
-                  SET_LEDC_NAMES[gLedColorIdx]);
+                  SET_LEDC_NAMES[gLedColorIdx], gGhostEnabled ? "on" : "off");
+    Serial.printf("[settings] pet: %s ring, %s sound\n",
+                  SET_LEDC_NAMES[gPetColorIdx], SET_PETSND_NAMES[gPetSoundIdx]);
 }
 
 void settingsSetVol(int idx) {
@@ -229,38 +320,181 @@ void settingsSetLedColor(int idx) {
     gLedColorIdx = constrain(idx, 0, SET_LEDC_N - 1);
     sPrefs.begin(NVS_NS, false); sPrefs.putInt("ledc", gLedColorIdx); sPrefs.end();
 }
+// Toggling this only adds/removes the drawer tile — GhostApp stays registered, so
+// app indices (and anything that remembers one) are unaffected either way.
+void settingsSetPetColor(int idx) {
+    gPetColorIdx = constrain(idx, 0, SET_LEDC_N - 1);
+    sPrefs.begin(NVS_NS, false); sPrefs.putInt("petc", gPetColorIdx); sPrefs.end();
+}
+// Takes effect on the NEXT pet: TalkApp rebuilds its one-shot buffer when it
+// notices the index changed, rather than synthesising on every touch.
+void settingsSetPetSound(int idx) {
+    gPetSoundIdx = constrain(idx, 0, SET_PETSND_N - 1);
+    sPrefs.begin(NVS_NS, false); sPrefs.putInt("petsnd", gPetSoundIdx); sPrefs.end();
+}
+void settingsSetEvpAudio(bool on) {
+    gEvpAudio = on;
+    sPrefs.begin(NVS_NS, false); sPrefs.putBool("evpaud", gEvpAudio); sPrefs.end();
+}
+void settingsSetGhost(bool on) {
+    gGhostEnabled = on;
+    sPrefs.begin(NVS_NS, false); sPrefs.putBool("ghost", gGhostEnabled); sPrefs.end();
+    Serial.printf("[settings] ghost hunting %s\n", on ? "enabled" : "disabled");
+}
 
 // GET /health against the runtime record. Returns the HTTP code, or a negative
 // value on a connection-level failure (no route / TLS / timeout). 2xx = online.
 static int _healthCheck() {
     WiFiClientSecure tls;
     tls.setInsecure();               // LAN mkcert self-signed cert
-    tls.setTimeout(8000);
+    // 3 s, not 8. This runs from loop() and blocks it; the server is a machine on
+    // the same LAN, so anything slower than this is down rather than busy, and
+    // waiting longer only lengthens a visible freeze.
+    tls.setTimeout(3000);
     HTTPClient http;
     if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/health", true)) return -1000;
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-    http.addHeader("X-Ph3b3-Device", "stackchan");
-    http.setTimeout(8000);
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
     int code = http.GET();
     http.end();
     return code;                     // 2xx online; 401/403 denied; <0 no route
 }
 
+// ── Emotion ──────────────────────────────────────────────────────────────────
+// GET /emotion and wear what it says. Nyx holds the state; this device is a
+// display for it and never decides one for itself — so there is nothing to
+// persist here, and a reboot simply asks again.
+//
+// Deliberately NOT folded into /health. That endpoint answers mid-startup
+// precisely because it touches nothing, and the status word depends on it; a
+// face detail must not be able to make the health probe slower or failable.
+//
+// Same blocking-TLS discipline as the Argus heartbeat: this runs from loop(),
+// so it is SKIPPED while capturing rather than deferred. A stale face is a
+// cosmetic fault; a hole in a recording is not.
+static uint32_t sLastEmotion = 0;
+#define EMOTION_POLL_MS  20000UL       // 20 s — matches the health re-probe cadence
+
+static void _fetchEmotion() {
+    if (WiFi.status() != WL_CONNECTED) return;
+    WiFiClientSecure tls;
+    tls.setInsecure();                 // LAN mkcert self-signed cert
+    tls.setTimeout(3000);
+    HTTPClient http;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/emotion", true)) return;
+    http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
+    // Carry the last heartbeat's outcome out on the call that works. Costs one
+    // short header on a request already being made, and it is the only way this
+    // device can report a failure in the channel that IS the failure.
+    if (sLastHbCode) http.addHeader("X-Ph3b3-Hb", String(sLastHbCode));
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
+    int code = http.GET();
+    if (code < 200 || code >= 300) {   // unreachable or refused: keep the last look
+        http.end();                    // NOT clearEmotion() — a dropped poll is not
+        return;                        // a decision that she now feels nothing
+    }
+
+    // Filter to the device block. The full response carries the whole selector
+    // table for the panel, which is far more than this device should parse on a
+    // 20 s loop.
+    JsonDocument filter;
+    filter["device"]["emotion"] = true;
+    filter["device"]["dio"]     = true;
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, http.getStream(),
+                                               DeserializationOption::Filter(filter));
+    http.end();
+    if (err) return;
+
+    JsonObject dev = doc["device"];
+    const char* emo = dev["emotion"];
+    JsonObject dio  = dev["dio"];
+    // "none" (or a null dio block) is a real answer meaning no emotion, and it
+    // must clear a previously worn one — otherwise turning the selector off
+    // leaves her stuck wearing whatever she had last.
+    if (!emo || !strcmp(emo, "none") || dio.isNull()) { face.clearEmotion(); return; }
+
+    face.setEmotion(dio["bright"] | 1.0f,
+                    dio["mouth"]  | 0.0f,
+                    dio["eyelid"] | 0.0f,
+                    dio["blush"]  | false);
+}
+
+// ── Clock ────────────────────────────────────────────────────────────────────
+// NOTHING else on this device ever sets the RTC, so it holds whatever it was last
+// left on — in practice UTC, while Nyx runs local time. That is a silent four-hour
+// skew, and it matters because investigation bundles are joined to Phoebe's hunt
+// records by wall-clock time, and she stamps hers with naive local time. A skewed
+// bundle does not error; it matches nothing, and reads as "no hunt was running".
+//
+// Sync to the SERVER, not to NTP. The server's clock is the one the join actually
+// compares against, so syncing to it is correct by construction — and it needs no
+// DNS and no timezone string carried on the device.
+int  gClockOffsetMin = 0;       // server's UTC offset in minutes, recorded in manifests
+bool gClockSynced    = false;   // false → RTC stamps are of unknown origin, don't trust them
+
+static bool _syncClockFromServer() {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    WiFiClientSecure tls; tls.setInsecure(); tls.setTimeout(6000);
+    HTTPClient http;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/time", true)) return false;
+    http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
+    http.setTimeout(6000);
+    int code = http.GET();
+    String body = (code == HTTP_CODE_OK) ? http.getString() : String();
+    http.end();
+    if (code != HTTP_CODE_OK) { Serial.printf("[clock] /time -> %d\n", code); return false; }
+
+    JsonDocument doc;
+    if (deserializeJson(doc, body)) return false;
+    const char* iso = doc["iso"];
+    if (!iso) return false;
+
+    int y, mo, dd, hh, mi, ss;
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &y, &mo, &dd, &hh, &mi, &ss) != 6) return false;
+    if (y < 2020 || mo < 1 || mo > 12 || dd < 1 || dd > 31) return false;  // refuse nonsense
+
+    struct tm t = {};
+    t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = dd;
+    t.tm_hour = hh; t.tm_min = mi; t.tm_sec = ss;
+    M5.Rtc.setDateTime(&t);
+
+    gClockOffsetMin = doc["offset_min"] | 0;
+    gClockSynced    = true;
+    Serial.printf("[clock] set from server: %s (utc offset %d min)\n", iso, gClockOffsetMin);
+    return true;
+}
+
 // POST a tiny status JSON to /argus/heartbeat (fleet observability). Rides the
-// verified check-in path (Basic auth + X-Ph3b3-Device: stackchan — the server
-// IP-pins Dio via dio_host). Fire-and-forget: any failure is ignored so a flaky
+// verified check-in path (Basic auth + X-Ph3b3-Device: SC_DEVICE_NAME — the
+// server IP-pins Dio via dio_host). Fire-and-forget: any failure is ignored so a flaky
 // network never stalls the face. Payload stays well under 200 B.
 static void _sendArgusHeartbeat() {
     if (WiFi.status() != WL_CONNECTED) return;
     WiFiClientSecure tls;
     tls.setInsecure();
-    tls.setTimeout(6000);
+    // 3000, not 2500. Every other call from this device allows 3000 and they all
+    // land; the heartbeat allowed 2500 and stopped arriving — no rejection at the
+    // server, no ARGUS log line, nothing. A TLS handshake plus POST that finishes
+    // between 2.5s and 3.0s fails only this one, which is exactly the pattern
+    // observed. Matching the calls that work removes the difference rather than
+    // guessing at it.
+    tls.setTimeout(3000);   // LAN; a slower answer means down, not busy
     HTTPClient http;
-    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/argus/heartbeat", true)) return;
+    if (!http.begin(tls, gSrvHost.c_str(), gSrvPort, "/argus/heartbeat", true)) {
+        sLastHbCode = -1000;                 // could not even open the connection
+        return;
+    }
     http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-    http.addHeader("X-Ph3b3-Device", "stackchan");
+    http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
     http.addHeader("Content-Type", "application/json");
-    http.setTimeout(6000);
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
     // Battery + charging (M5Unified PMIC). Unavailable → JSON null, never a guess.
     int32_t _lvl = M5.Power.getBatteryLevel();
     char batStr[8];
@@ -273,7 +507,9 @@ static void _sendArgusHeartbeat() {
         "{\"battery\":%s,\"charging\":%s,\"rssi\":%d,\"uptime\":%lu,\"firmware_hash\":\"%s\",\"free_heap\":%u}",
         batStr, chgStr, (int)WiFi.RSSI(),
         (unsigned long)(millis() / 1000UL), ARGUS_FW_HASH, (unsigned)ESP.getFreeHeap());
-    http.POST((uint8_t*)body, n);
+    sLastHbCode = http.POST((uint8_t*)body, n);
+    if (sLastHbCode < 200 || sLastHbCode >= 300)
+        Serial.printf("[argus] heartbeat POST -> %d\n", sLastHbCode);
     http.end();
 }
 
@@ -341,7 +577,7 @@ static void _flushVadTurn() {
     HTTPClient http;
     if (http.begin(tls, gSrvHost.c_str(), gSrvPort, "/vad/turn", true)) {
         http.setAuthorization(gSrvUser.c_str(), gSrvPass.c_str());
-        http.addHeader("X-Ph3b3-Device", "stackchan");
+        http.addHeader("X-Ph3b3-Device", SC_DEVICE_NAME);
         http.addHeader("Content-Type", "application/json");
         http.setTimeout(6000);
         char body[320];
@@ -444,6 +680,41 @@ static void _clearSlot(int i) {
     sPrefs.remove(PASS_KEYS[i]);
     sPrefs.end();
     Serial.printf("[wifi] slot %d cleared\n", i);
+}
+
+// Read one slot back. The portal prefills the SSID boxes so re-opening it to add
+// a fallback doesn't make you retype what's already saved, and so a blank
+// password box can mean "keep the saved one" for an unchanged SSID.
+static String _slotSsid(int i) {
+    if (i < 0 || i >= SC_MAX_NETS) return "";
+    sPrefs.begin(NVS_NS, true);
+    String s = sPrefs.getString(SSID_KEYS[i], "");
+    sPrefs.end();
+    return s;
+}
+
+static String _slotPass(int i) {
+    if (i < 0 || i >= SC_MAX_NETS) return "";
+    sPrefs.begin(NVS_NS, true);
+    String s = sPrefs.getString(PASS_KEYS[i], "");
+    sPrefs.end();
+    return s;
+}
+
+// Minimal attribute escaper. An SSID may legitimately contain ' or & — unescaped
+// it would break out of value='...' and mangle the rest of the form.
+static String _attr(const String& s) {
+    String o; o.reserve(s.length() + 8);
+    for (unsigned i = 0; i < s.length(); i++) {
+        char c = s[i];
+        if      (c == '&')  o += "&amp;";
+        else if (c == '\'') o += "&#39;";
+        else if (c == '"')  o += "&quot;";
+        else if (c == '<')  o += "&lt;";
+        else if (c == '>')  o += "&gt;";
+        else                o += c;
+    }
+    return o;
 }
 
 // Next filled slot at or after `from`, or -1 if the pass is out of candidates.
@@ -568,14 +839,82 @@ static uint16_t _pcol(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 
+// ── On-device escape hatch from the portal screen ────────────────────────────
+// The setup card tells you to join an AP and open a browser, and until now that
+// was the only way out of it. When the phone portal fails — and on this device
+// it has, silently, accepting credentials the captive-portal browser never
+// actually POSTed — the screen showing the IP became a dead end you could only
+// leave by reflashing.
+//
+// The slot list already offers "Phone setup" as a way IN to the portal. This is
+// the missing way back, so the two onboarding routes point at each other instead
+// of the phone being a one-way door.
+//
+// Declared here because the editor lives further down the file with the rest of
+// the slot UI; it belongs there, not hoisted up to satisfy a call site.
+static bool _wsEditSlot(int i);
+static void _wsDrainTouch();
+
+// Big and violet, not a footer strip. Both routes are offered on one screen and
+// the on-device one has to look like an equal option rather than a footnote —
+// somebody standing in front of a device that says "join this AP on your phone"
+// will do that, and keep doing it, unless the alternative is impossible to miss.
+// A 56px target is also the one you can hit without aiming.
+static const int PORTAL_BTN_Y = 146;
+static const int PORTAL_BTN_H = 56;
+
+// Drawn once on entry, and again if the on-device editor is cancelled — the
+// keyboard overwrites the whole screen, so coming back has to repaint it.
+static void _drawPortalCard() {
+    auto& d = M5StackChan.Display();
+    int cx = d.width() / 2;
+    d.fillScreen(_pcol(8, 6, 20));
+    d.setTextDatum(top_center);
+    d.setTextSize(2); d.setTextColor(_pcol(200, 130, 255), _pcol(8, 6, 20));
+    d.drawString("WiFi Setup", cx, 8);
+
+    // Route one: the phone. Kept in full — it is still the only surface that can
+    // edit the server host/port, so it is not being demoted, just given company.
+    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
+    d.drawString("On your phone, join WiFi:", cx, 36);
+    d.setTextSize(2); d.setTextColor(_pcol(150, 240, 170), _pcol(8, 6, 20));
+    d.drawString(SC_DEVICE_LABEL "-Setup", cx, 50);
+    d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
+    d.drawString("then browse to:", cx, 76);
+    d.setTextSize(2); d.setTextColor(_pcol(150, 210, 255), _pcol(8, 6, 20));
+    d.drawString("192.168.4.1", cx, 92);
+
+    // Say "or" out loud. Two routes on one screen with nothing between them
+    // reads as a set of steps to follow in order, which is the opposite of what
+    // this screen means.
+    d.setTextSize(1); d.setTextColor(_pcol(120, 110, 160), _pcol(8, 6, 20));
+    d.drawString("- or -", cx, 124);
+
+    // Route two: right here. Violet, full width, 56px tall — an equal option
+    // rather than a footnote.
+    const int bx = 16, bw = d.width() - 32;
+    d.fillRoundRect(bx, PORTAL_BTN_Y, bw, PORTAL_BTN_H, 10, _pcol(124, 58, 205));
+    d.drawRoundRect(bx, PORTAL_BTN_Y, bw, PORTAL_BTN_H, 10, _pcol(190, 145, 255));
+    d.drawRoundRect(bx + 1, PORTAL_BTN_Y + 1, bw - 2, PORTAL_BTN_H - 2, 9,
+                    _pcol(190, 145, 255));   // 2px edge so it reads as raised
+    d.setTextDatum(middle_center);
+    d.setTextSize(2); d.setTextColor(_pcol(255, 250, 255), _pcol(124, 58, 205));
+    d.drawString("Enter WiFi here", cx, PORTAL_BTN_Y + PORTAL_BTN_H / 2);
+
+    d.setTextDatum(top_center);
+    d.setTextSize(1); d.setTextColor(_pcol(150, 140, 190), _pcol(8, 6, 20));
+    d.drawString("no phone needed - type it on this screen", cx, PORTAL_BTN_Y + PORTAL_BTN_H + 10);
+}
+
+
 static void _runPortal() {
-    Serial.println("[wifi] portal — Dio-Setup 192.168.4.1");
+    Serial.println("[wifi] portal — " SC_DEVICE_LABEL "-Setup 192.168.4.1");
     face.setState(Ph3b3Face::CONNECTING);
 
     WiFi.mode(WIFI_OFF);
     delay(200);
     WiFi.mode(WIFI_AP);
-    WiFi.softAP("Dio-Setup");
+    WiFi.softAP(SC_DEVICE_LABEL "-Setup");
     delay(200);
 
     DNSServer dns;
@@ -584,11 +923,14 @@ static void _runPortal() {
     WebServer server(80);
 
     server.on("/", HTTP_GET, [&]() {
+        // Prefill what's already saved so adding a fallback in the field doesn't
+        // mean retyping the networks that already work.
+        String net0 = _slotSsid(0), net1 = _slotSsid(1), net2 = _slotSsid(2);
         server.send(200, "text/html",
             "<!DOCTYPE html><html><head>"
             "<meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Dio Setup</title>"
+            "<title>" SC_DEVICE_LABEL " Setup</title>"
             "<style>"
             "body{font-family:sans-serif;background:#0a0318;color:#e0d4ff;"
                  "max-width:480px;margin:0 auto;padding:1rem}"
@@ -603,14 +945,26 @@ static void _runPortal() {
                    "font-weight:700;cursor:pointer}"
             "button:hover{background:#9333ea}"
             "</style></head><body>"
-            "<h1>Dio Setup</h1>"
-            "<p>Enter your WiFi credentials. "
-            "Additional networks sync from Ph3b3 after first connect.</p>"
+            "<h1>" SC_DEVICE_LABEL " Setup</h1>"
+            "<p>Up to three networks. She tries them top to bottom on every boot "
+            "and the first one that answers wins — so put home at the top and the "
+            "away network underneath. Leave a name blank to forget that slot.</p>"
             "<form method='POST' action='/save'>"
             "<label>WiFi Name (SSID)</label>"
-            "<input name='ssid' autocomplete='off' autofocus required>"
+            "<input name='ssid' autocomplete='off' autofocus required value='" + _attr(net0) + "'>"
             "<label>WiFi Password (network key)</label>"
-            "<input name='pass' type='password' required minlength='8'>"
+            "<input name='pass' type='password' minlength='8' placeholder='"
+              + String(net0.length() ? "(blank keeps saved password)" : "") + "'>"
+            "<label>Fallback network — name (optional)</label>"
+            "<input name='ssid1' autocomplete='off' value='" + _attr(net1) + "'>"
+            "<label>Fallback network — password</label>"
+            "<input name='pass1' type='password' minlength='8' placeholder='"
+              + String(net1.length() ? "(blank keeps saved password)" : "") + "'>"
+            "<label>Second fallback — name (optional)</label>"
+            "<input name='ssid2' autocomplete='off' value='" + _attr(net2) + "'>"
+            "<label>Second fallback — password</label>"
+            "<input name='pass2' type='password' minlength='8' placeholder='"
+              + String(net2.length() ? "(blank keeps saved password)" : "") + "'>"
             "<label>Ph3b3 host</label>"
             "<input name='host' value='" + gSrvHost + "'>"
             "<label>Ph3b3 port</label>"
@@ -670,23 +1024,48 @@ static void _runPortal() {
     });
 
     server.on("/save", HTTP_POST, [&]() {
-        String ssid = server.arg("ssid"); ssid.trim();
-        String pass = server.arg("pass"); pass.trim();
-        String host = server.arg("host"); host.trim();
+        // Sanitised, not merely trimmed. Typing "https://nyx:7331/" into a field
+        // labelled Host is the obvious mistake and nothing used to warn you — it
+        // just stored an unreachable string and reported "no route" forever.
+        // A port typed here wins over the port field, since it is the more
+        // specific thing the operator actually typed.
+        String host = _sanitizeHost(server.arg("host"));
         int    port = server.arg("port").toInt();
-        // Require BOTH SSID and key. A blank password saves an unjoinable network
-        // and reboots into it — the lockout. This mirrors the form's `required`,
-        // for any client that bypasses browser validation.
-        if (ssid.length() == 0 || pass.length() == 0) {
-            server.send(400, "text/plain",
-                ssid.length() == 0 ? "WiFi name (SSID) required"
-                                   : "WiFi password (network key) required");
+        int    hcolon = host.lastIndexOf(':');
+        if (hcolon > 0) {
+            int p2 = host.substring(hcolon + 1).toInt();
+            if (p2 > 0 && p2 < 65536) port = p2;
+            host = host.substring(0, hcolon);
+        }
+
+        static const char* SSID_ARGS[] = {"ssid", "ssid1", "ssid2"};
+        static const char* PASS_ARGS[] = {"pass", "pass1", "pass2"};
+        String ssid[SC_MAX_NETS], pass[SC_MAX_NETS];
+        bool   keep[SC_MAX_NETS] = {false};
+        for (int i = 0; i < SC_MAX_NETS; i++) {
+            ssid[i] = server.arg(SSID_ARGS[i]); ssid[i].trim();
+            pass[i] = server.arg(PASS_ARGS[i]); pass[i].trim();
+        }
+        // Slot 0 is the primary and stays mandatory; the fallbacks are optional.
+        if (ssid[0].length() == 0) {
+            server.send(400, "text/plain", "WiFi name (SSID) required");
             return;
         }
-        sPrefs.begin(NVS_NS, false);
-        sPrefs.putString(SSID_KEYS[0], ssid);
-        sPrefs.putString(PASS_KEYS[0], pass);
-        sPrefs.end();
+        // Validate EVERY slot before writing ANY, so a rejected fallback can't
+        // leave the primary half-saved. A blank password against a NEW network is
+        // the lockout (saves something unjoinable, then reboots into it) — refuse.
+        // A blank password against an UNCHANGED name means "keep the saved one".
+        for (int i = 0; i < SC_MAX_NETS; i++) {
+            if (ssid[i].length() == 0 || pass[i].length() > 0) continue;
+            if (_slotSsid(i) == ssid[i] && _slotPass(i).length() > 0) { keep[i] = true; continue; }
+            server.send(400, "text/plain",
+                "WiFi password (network key) required for " + ssid[i]);
+            return;
+        }
+        for (int i = 0; i < SC_MAX_NETS; i++) {
+            if (ssid[i].length() == 0) _clearSlot(i);        // blank name = forget it
+            else if (!keep[i])         _saveSlot(i, ssid[i], pass[i]);
+        }
         // Per-device Ph3b3 key — blank keeps the saved key (parallel to Wi-Fi pass).
         // NOTE: the setup AP is open, so this key (like the Wi-Fi password) crosses
         // it in the clear during the brief setup window — same exposure, local only.
@@ -700,7 +1079,11 @@ static void _runPortal() {
             "<html><body style='font-family:sans-serif;background:#0a0318;"
             "color:#e0d4ff;text-align:center;padding:2rem'>"
             "<h2 style='color:#a855f7'>Saved!</h2>"
-            "<p>Rebooting Dio to join <b>" + ssid + "</b>...</p>"
+            "<p>Rebooting " SC_DEVICE_LABEL " to join <b>" + _attr(ssid[0]) + "</b>"
+            + (ssid[1].length() || ssid[2].length()
+                 ? ", falling back to <b>" + _attr(ssid[1].length() ? ssid[1] : ssid[2]) + "</b>"
+                 : String(""))
+            + "...</p>"
             "</body></html>"
         );
         delay(1000);
@@ -712,29 +1095,36 @@ static void _runPortal() {
     // Static setup screen so this mode is OBVIOUS instead of looking like a hang.
     // (The CONNECTING face's "connecting" label read as "stuck connecting".)
     // Drawn once; the loop below no longer calls face.update(), so it persists.
-    {
-        auto& d = M5StackChan.Display();
-        int cx = d.width() / 2;
-        d.fillScreen(_pcol(8, 6, 20));
-        d.setTextDatum(top_center);
-        d.setTextSize(2); d.setTextColor(_pcol(200, 130, 255), _pcol(8, 6, 20));
-        d.drawString("WiFi Setup", cx, 14);
-        d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
-        d.drawString("On your phone, join WiFi:", cx, 56);
-        d.setTextSize(2); d.setTextColor(_pcol(150, 240, 170), _pcol(8, 6, 20));
-        d.drawString("Dio-Setup", cx, 80);
-        d.setTextSize(1); d.setTextColor(_pcol(215, 200, 245), _pcol(8, 6, 20));
-        d.drawString("then open in a browser:", cx, 124);
-        d.setTextSize(2); d.setTextColor(_pcol(150, 210, 255), _pcol(8, 6, 20));
-        d.drawString("192.168.4.1", cx, 148);
-        d.setTextSize(1); d.setTextColor(_pcol(150, 140, 190), _pcol(8, 6, 20));
-        d.drawString("Enter your WiFi name + key", cx, 198);
-    }
+    _drawPortalCard();
 
     while (true) {
         M5StackChan.update();      // servos/touch stay alive
         dns.processNextRequest();
         server.handleClient();
+
+        // Tap the footer to enter WiFi on the device instead of via the phone.
+        // The AP and web server are deliberately LEFT UP: tearing them down and
+        // rebuilding them to come back from a cancelled keyboard is three more
+        // things to get wrong, and the only cost of leaving them is that the
+        // phone portal is unresponsive while somebody is typing here — which is
+        // exactly when nobody is using it.
+        {
+            auto& d = M5StackChan.Display();
+            int16_t tx = 0, ty = 0;
+            if (d.getTouch(&tx, &ty) &&
+                ty >= PORTAL_BTN_Y && ty < PORTAL_BTN_Y + PORTAL_BTN_H) {
+                _wsDrainTouch();                  // don't let this tap fall into the keyboard
+                if (_wsEditSlot(0)) {
+                    // Saved. Restart rather than trying to join from inside the
+                    // portal — same ending as the phone form's /save, so both
+                    // routes leave the device in one state instead of two.
+                    Serial.println("[wifi] slot 1 set on-device — restarting");
+                    ESP.restart();
+                }
+                _drawPortalCard();                // cancelled — put the card back
+                _wsDrainTouch();
+            }
+        }
         delay(5);                  // NO face.update() — keep the static setup screen up
     }
 }
@@ -757,6 +1147,16 @@ static const int      WS_ROW_H   = 38;
 static const int      WS_FOOT_Y  = 172;
 static const int      WS_FOOT_H  = 30;
 static const uint32_t WS_HOLD_MS = 900;    // hold-to-clear duration
+
+// Footer splits in two: phone portal on the left, wipe-all on the right. Wiping
+// every slot is what you want when the house WiFi changed and all three saved
+// networks are now wrong — the state that stranded two units today.
+//
+// Tap, then confirm. One confirmation because this is the last way onto the
+// network, and a stray thumb should not strand a device that then cannot tell
+// you it did. Red so it never reads as another navigation button.
+static const int WS_WIPE_W   = 96;    // right-hand footer button width
+static const int WS_FOOT_GAP = 8;
 static const int      WS_SWIPE   = 70;     // right-to-left exit threshold
 
 // Centred status card. line2 optional (pass "" to omit).
@@ -772,7 +1172,7 @@ static void _wsMsg(const char* line1, const String& line2, uint16_t accent, uint
     }
     if (holdMs) {
         uint32_t t0 = millis();
-        while (millis() - t0 < holdMs) { M5StackChan.update(); delay(10); }
+        while (millis() - t0 < holdMs) { M5StackChan.update(); powerCheck(); delay(10); }
     }
 }
 
@@ -783,7 +1183,7 @@ static void _wsMsg(const char* line1, const String& line2, uint16_t accent, uint
 static void _wsDrainTouch() {
     auto& d = M5StackChan.Display();
     int16_t x = 0, y = 0;
-    while (d.getTouch(&x, &y)) { M5StackChan.update(); delay(8); }
+    while (d.getTouch(&x, &y)) { M5StackChan.update(); powerCheck(); delay(8); }
     delay(60);
 }
 
@@ -826,6 +1226,67 @@ static void _wsDrawRow(int i, const String& ssid, bool active, float holdFrac) {
     }
 }
 
+// Two footer buttons. Left = phone portal (unchanged). Right = wipe all.
+static void _wsDrawFooter() {
+    auto& d = M5StackChan.Display();
+    const int w  = d.width();
+    const int lw = w - 16 - WS_WIPE_W - WS_FOOT_GAP;      // left button width
+    const int rx = w - 8 - WS_WIPE_W;                      // right button x
+
+    d.fillRoundRect(8, WS_FOOT_Y, lw, WS_FOOT_H, 6, _pcol(26, 16, 58));
+    d.drawRoundRect(8, WS_FOOT_Y, lw, WS_FOOT_H, 6, _pcol(90, 55, 165));
+    d.setTextDatum(middle_center);
+    d.setTextColor(_pcol(150, 210, 255), _pcol(26, 16, 58));
+    d.drawString("Phone setup", 8 + lw / 2, WS_FOOT_Y + WS_FOOT_H / 2);
+
+    d.fillRoundRect(rx, WS_FOOT_Y, WS_WIPE_W, WS_FOOT_H, 6, _pcol(70, 18, 30));
+    d.drawRoundRect(rx, WS_FOOT_Y, WS_WIPE_W, WS_FOOT_H, 6, _pcol(200, 70, 80));
+    d.setTextColor(_pcol(255, 170, 170), _pcol(70, 18, 30));
+    d.drawString("Wipe all", rx + WS_WIPE_W / 2, WS_FOOT_Y + WS_FOOT_H / 2);
+    d.setTextDatum(top_center);
+}
+
+// Confirm screen for the wipe. Two big targets; anything else cancels.
+// Returns true only on an explicit Yes.
+static bool _wsConfirmWipe() {
+    auto& d = M5StackChan.Display();
+    const int w = d.width(), h = d.height();
+    _wsDrainTouch();
+    d.fillScreen(_pcol(8, 6, 20));
+    d.setTextDatum(top_center);
+    d.setTextSize(2); d.setTextColor(_pcol(255, 170, 170), _pcol(8, 6, 20));
+    d.drawString("Wipe all WiFi?", w / 2, 22);
+    d.setTextSize(1); d.setTextColor(_pcol(200, 185, 235), _pcol(8, 6, 20));
+    d.drawString("Forgets all saved networks.", w / 2, 58);
+    d.drawString("You can re-enter one on this screen.", w / 2, 74);
+
+    const int by = 120, bh = 60, bw = (w - 40) / 2;
+    d.fillRoundRect(16, by, bw, bh, 8, _pcol(70, 18, 30));
+    d.drawRoundRect(16, by, bw, bh, 8, _pcol(200, 70, 80));
+    d.fillRoundRect(w - 16 - bw, by, bw, bh, 8, _pcol(26, 16, 58));
+    d.drawRoundRect(w - 16 - bw, by, bw, bh, 8, _pcol(90, 55, 165));
+    d.setTextDatum(middle_center);
+    d.setTextSize(2);
+    d.setTextColor(_pcol(255, 190, 190), _pcol(70, 18, 30));
+    d.drawString("Wipe", 16 + bw / 2, by + bh / 2);
+    d.setTextColor(_pcol(190, 210, 255), _pcol(26, 16, 58));
+    d.drawString("Cancel", w - 16 - bw / 2, by + bh / 2);
+    d.setTextDatum(top_center); d.setTextSize(1);
+
+    for (;;) {
+        M5StackChan.update();
+        powerCheck();
+        int16_t tx = 0, ty = 0;
+        if (d.getTouch(&tx, &ty)) {
+            bool inRow = (ty >= by && ty < by + bh);
+            _wsDrainTouch();
+            if (inRow && tx < w / 2) return true;    // left = Wipe
+            return false;                            // right, or anywhere else = Cancel
+        }
+        delay(8);
+    }
+}
+
 static void _wsDrawList(String ssids[], const String& conn, int holdRow, float holdFrac) {
     auto& d = M5StackChan.Display();
     const int w = d.width();
@@ -847,12 +1308,7 @@ static void _wsDrawList(String ssids[], const String& conn, int holdRow, float h
         _wsDrawRow(i, ssids[i], conn.length() && ssids[i] == conn,
                    i == holdRow ? holdFrac : 0.0f);
 
-    // Footer: the phone portal is still the only way to edit the server record.
-    d.fillRoundRect(8, WS_FOOT_Y, w - 16, WS_FOOT_H, 6, _pcol(26, 16, 58));
-    d.drawRoundRect(8, WS_FOOT_Y, w - 16, WS_FOOT_H, 6, _pcol(90, 55, 165));
-    d.setTextDatum(middle_center);
-    d.setTextColor(_pcol(150, 210, 255), _pcol(26, 16, 58));
-    d.drawString("Phone setup (server + WiFi)", w / 2, WS_FOOT_Y + WS_FOOT_H / 2);
+    _wsDrawFooter();
 
     d.setTextDatum(top_center);
     d.setTextColor(_pcol(120, 110, 160), _pcol(8, 6, 20));
@@ -890,6 +1346,69 @@ static bool _wsEditSlot(int i) {
     return true;
 }
 
+// ── Server target editor (Settings > Server) ─────────────────────────────────
+// DHCP moves Nyx. Before this, correcting her address meant the phone portal,
+// which on Iris you cannot even reach without wiping WiFi credentials first —
+// the 2026-07-29 audit's Fault B took a day to chase for exactly that reason.
+// The address you must fix to reach the server should not itself require the
+// server, or a phone.
+//
+// Writes through _saveServer() so the record stays ATOMIC: user and pass are
+// carried over untouched, never a partial write (the Iris split-config lesson).
+void launchServerEdit() {
+    auto& d = M5StackChan.Display();
+
+    String host = tkPrompt("Ph3b3 host (IP or name)", false, gSrvHost);
+    if (host.length() == 0) return;                  // cancelled — change nothing
+    host = _sanitizeHost(host);
+    if (host.length() == 0) return;
+
+    // A port typed into the host field is the documented footgun (audit item 5).
+    // Split it out and say so rather than refusing, or silently dialling ":0".
+    int  port     = gSrvPort;
+    bool tookPort = false;
+    int  colon    = host.lastIndexOf(':');
+    if (colon > 0) {
+        int p = host.substring(colon + 1).toInt();
+        if (p > 0 && p < 65536) { port = p; tookPort = true; }
+        host = host.substring(0, colon);
+    }
+
+    if (!tookPort) {
+        String ps = tkPrompt("Port", false, String(gSrvPort));
+        if (ps.length()) {
+            int p = ps.toInt();
+            if (p > 0 && p < 65536) port = p;
+        }
+    }
+
+    _saveServer(host, port, gSrvUser, gSrvPass);     // atomic; creds preserved
+    Serial.printf("[srv] target set from Settings: %s:%d\n", host.c_str(), port);
+
+    // Prove it immediately. A settings screen that accepts an address without
+    // saying whether anything answers is how a stale IP survives for a week.
+    d.fillScreen(TFT_BLACK);
+    d.setTextDatum(middle_center);
+    d.setTextSize(1);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+    d.drawString(host + ":" + String(port), d.width() / 2, 96);
+    if (tookPort) d.drawString("(port taken from the host you typed)", d.width() / 2, 116);
+    d.drawString("checking...", d.width() / 2, 136);
+
+    int code = _healthCheck();
+    bool ok  = (code >= 200 && code < 300);
+    // 401/403 means something IS there and answering — the address is right even
+    // if the key is not, which is a completely different problem to "no route".
+    bool answering = (code == 401 || code == 403);
+    d.fillRect(0, 128, d.width(), 24, TFT_BLACK);
+    d.setTextColor(ok ? TFT_GREEN : (answering ? TFT_YELLOW : TFT_RED), TFT_BLACK);
+    d.drawString(ok        ? "online"
+               : answering ? "reached it, but auth was refused"
+                           : "no answer at that address", d.width() / 2, 136);
+    delay(2200);
+    _refreshHealthStatus();
+}
+
 void launchWifiSlots() {
     auto& d = M5StackChan.Display();
     String ssids[SC_MAX_NETS], passes[SC_MAX_NETS];
@@ -925,7 +1444,8 @@ void launchWifiSlots() {
             if (ty >= WS_ROW_Y0 && ty < WS_ROW_Y0 + SC_MAX_NETS * WS_ROW_H)
                 downRow = (ty - WS_ROW_Y0) / WS_ROW_H;
             else if (ty >= WS_FOOT_Y && ty < WS_FOOT_Y + WS_FOOT_H)
-                downRow = -1;
+                downRow = (tx >= d.width() - 8 - WS_WIPE_W) ? -3   // right = wipe all
+                                                            : -1;  // left  = phone portal
         } else if (touching) {                            // held
             lastX = tx; lastY = ty;
             bool moved = abs(lastX - downX) > 14 || abs(lastY - downY) > 14;
@@ -955,6 +1475,19 @@ void launchWifiSlots() {
             if (dx < -WS_SWIPE && abs(dy) < 55) return;   // right-to-left → back to Settings
             if (abs(dx) < 14 && abs(dy) < 14) {
                 if (row == -1) { _runPortal(); return; }  // never returns (reboots on save)
+                if (row == -3) {                          // wipe all, after confirming
+                    if (_wsConfirmWipe()) {
+                        for (int i = 0; i < SC_MAX_NETS; i++) _clearSlot(i);
+                        Serial.println("[wifi] all slots wiped on-device");
+                        // Deliberately NOT rebooting and NOT disconnecting: the
+                        // live link stays up so this screen is still usable, and
+                        // an empty table takes effect at the next boot. Say so,
+                        // or "wiped" while still showing "on <ssid>" reads as a
+                        // button that did nothing.
+                        _wsMsg("Wiped", "all slots - add one below", _pcol(255, 150, 150), 1400);
+                    }
+                    _wsDrainTouch(); dirty = true;
+                }
                 if (row >= 0)  { _wsEditSlot(row); _wsDrainTouch(); dirty = true; }
             } else {
                 dirty = true;                             // a stray drag smudged a row
@@ -980,13 +1513,31 @@ static void wifiSupervisorTick() {
         // Recover a stale non-online status word: re-probe /health every 20s ONLY
         // while not online. Stops once online — no probe cost or face stutter when
         // healthy. Covers a transient failure latched by the one-shot boot probe.
-        if (sSyncDone && millis() - sLastArgusHb > ARGUS_HEARTBEAT_MS) {
+        // Both calls below are SYNCHRONOUS TLS and block loop() for as long as
+        // their timeout allows. An app that is capturing cannot afford that: the
+        // mic queue holds ~256 ms, so a single stalled heartbeat does not slow the
+        // recording, it puts a hole in it. Freezing the UI mid-session is the
+        // milder half of the problem.
+        //
+        // Skipped, not deferred — a heartbeat that is 90 s late carries no useful
+        // information, and Argus reading her as silent while she records is a
+        // truthful description of what she is doing.
+        bool capturing = appMgr.active() && appMgr.active()->isRecording();
+        if (!capturing && sSyncDone && millis() - sLastArgusHb > ARGUS_HEARTBEAT_MS) {
             sLastArgusHb = millis();
             _sendArgusHeartbeat();
         }
-        if (sSyncDone && !sHealthOnline && millis() - sLastHealth > 20000) {
+        if (!capturing && sSyncDone && !sHealthOnline && millis() - sLastHealth > 20000) {
             sLastHealth = millis();
             _refreshHealthStatus();
+        }
+        // Emotion, only while ONLINE — the opposite gate to the health re-probe
+        // above, and for the same reason it stops once healthy: there is no point
+        // asking a server we already know we cannot reach, and every attempt is a
+        // 3 s stall in loop().
+        if (!capturing && sSyncDone && sHealthOnline && millis() - sLastEmotion > EMOTION_POLL_MS) {
+            sLastEmotion = millis();
+            _fetchEmotion();
         }
         return;
     }
@@ -1015,7 +1566,13 @@ static TalkApp      talkApp;
 static NetworkApp   networkApp;
 static KaraokeApp   karaokeApp;
 static GhostApp     ghostApp;
+static DndApp       dndApp;
 static SettingsApp  settingsApp;
+
+// Settings > Pet Sound preview — must sit AFTER talkApp is constructed, which is
+// why it lives here rather than beside camVisionCapture(). purr() plays whichever
+// waveform gPetSoundIdx selects and already refuses to stomp TTS or a live mic.
+void petSoundPreview() { talkApp.purr(); }
 
 // ── Servo constants ───────────────────────────────────────────────────────────
 static const int TILT_HOME    = 450;   // 45.0° — physical center for pitch
@@ -1280,6 +1837,10 @@ void setup() {
             // so a transient hiccup here doesn't stick. (Iris lesson)
             _refreshHealthStatus();
             sLastHealth = millis();
+            // Before anything can timestamp a recording. Failure is non-fatal —
+            // sessions still record, they just carry clock:"device" and are not
+            // joined to a hunt on time.
+            _syncClockFromServer();
         } else {
             // Every filled slot failed at boot → captive setup portal (onboarding).
             // Runtime drops are the watchdog's job (retry forever), not this.
@@ -1293,7 +1854,7 @@ void setup() {
             d.drawString("no answer from:", d.width() / 2, LY);
             d.drawString(tried.c_str(), d.width() / 2, LY + 14);
             d.setTextColor(TFT_WHITE, TFT_BLACK);
-            Serial.printf("[wifi] boot join failed (%s) — opening Dio-Setup portal\n",
+            Serial.printf("[wifi] boot join failed (%s) — opening " SC_DEVICE_LABEL "-Setup portal\n",
                           tried.c_str());
             delay(2500);
             _runPortal();
@@ -1313,10 +1874,14 @@ void setup() {
     vadStream.begin();   // start the core-0 VAD streaming task (idle until a recording arms it)
 
     appMgr.registerApp(&talkApp);     // 0
-    appMgr.registerApp(&networkApp);  // 1
+    // 1 — Ghost Hunting takes the drawer slot that used to hold Network. NetworkApp
+    // was a no-op stub (it only set the face to CONNECTING; the scan intent it was
+    // meant to route was never wired), so the tap is better spent on a mode that
+    // records something. Its header stays in the tree for that future rung.
+    appMgr.registerApp(&ghostApp);    // 1 — Ghost Hunting (hideable; see SettingsStore)
     appMgr.registerApp(&karaokeApp);  // 2
-    // appMgr.registerApp(&ghostApp);    // 3 — UNREGISTERED: a stray top-left crescent-tap trapped her in Ghost (FOCUSED/frown) with no voice; Ghost is a Rung-3 stub, so drop it from the menu
-    appMgr.registerApp(&settingsApp); // last — Settings (WiFi / Mic / Volume / LED)
+    appMgr.registerApp(&dndApp);      // 3 — D&D (character / dice / sheet)
+    appMgr.registerApp(&settingsApp); // last — Settings (WiFi / Mic / Volume / LED / Ghost)
 
     appMgr.begin(0);  // boot into Talk
     Serial.println("[rung4] setup done");
@@ -1339,9 +1904,32 @@ static int _cueLeds() {   // returns pet intensity 0..9 (for the pet-smile trigg
     bool listening = (face.getState() == Ph3b3Face::LISTENING);
     int  mode      = pet > 0 ? 2 : (listening ? 1 : 0);
 
-    if (mode == 2) {                   // PET → pink (locked), brighter the harder you pet
+    // ── RECORDING TALLY — outranks pet and listening ────────────────────────
+    // The only outward sign that she is capturing audio or images. Deliberately
+    // ABOVE pet in priority: petting her must not mask a live microphone.
+    //
+    // It also ignores the LED brightness setting's floor. Off is a preference for
+    // status lights; it is not a licence to record people invisibly, so the tally
+    // keeps a hard minimum no settings knob can take below.
+    if (appMgr.active() && appMgr.active()->isRecording()) {
+        float b = gLedBrightness < 0.35f ? 0.35f : gLedBrightness;   // hard floor
+        float pulse = 0.55f + 0.45f * (0.5f + 0.5f * sinf(millis() / 400.0f));
+        // Phosphor green — the uncanny one, not a friendly status green and not
+        // camera red. It has to be unmistakable as "this thing is listening" from
+        // across a dark room, and it is the only colour in the fleet that means it.
+        uint8_t r = (uint8_t)(90  * b * pulse);
+        uint8_t g = (uint8_t)(255 * b * pulse);
+        uint8_t bl = (uint8_t)(30 * b * pulse);
+        for (int i = 0; i < 12; i++) M5StackChan.setRgbColor(i, r, g, bl);
+        M5StackChan.refreshRgb();
+        lastMode = 3;
+        return pet;                    // still report pet so the rest of loop() works
+    }
+
+    if (mode == 2) {                   // PET → Settings > Pet Color, brighter the harder you pet
         float b = (0.55f + 0.45f * (pet >= 6 ? 1.0f : pet / 6.0f)) * gLedBrightness;
-        uint8_t r = (uint8_t)(255 * b), g = (uint8_t)(45 * b), bl = (uint8_t)(140 * b);
+        const uint8_t* pc = SET_LEDC_RGB[gPetColorIdx];
+        uint8_t r = (uint8_t)(pc[0] * b), g = (uint8_t)(pc[1] * b), bl = (uint8_t)(pc[2] * b);
         for (int i = 0; i < 12; i++) M5StackChan.setRgbColor(i, r, g, bl);
         M5StackChan.refreshRgb();
     } else if (mode == 1) {            // LISTENING → LED Color breathe (~25 fps)
@@ -1361,18 +1949,39 @@ static int _cueLeds() {   // returns pet intensity 0..9 (for the pet-smile trigg
     return pet;
 }
 
+// Single definition of "turn off", so every caller safe-homes the servos first.
+// Declared in PowerOff.h; defined here because it needs safeHome().
+void requestPowerOff() {
+    safeHome();
+    M5.Power.powerOff();
+}
+
 // ── loop ──────────────────────────────────────────────────────────────────────
 void loop() {
     M5StackChan.update();
 
     // Side-button deliberate hold → safe-home servos then PMIC power-off.
-    // Power = 1000ms deliberate hold (AXP2101 hardware floor, register 0x27 bits[3:2]=0b00).
-    // Intentional: prevents accidental power-off on the demo body. Tap does not trigger power.
-    // AXP2101 mapping: wasHold() = long press (>=1s fired while held); wasClicked() = short tap (<1s, on release).
-    if (M5.BtnPWR.wasHold()) {
-        safeHome();
-        M5.Power.powerOff();
-    }
+    // There are TWO power-button holds and they are easy to confuse. This line is
+    // only the first one.
+    //
+    //   ~1s  SOFTWARE. The AXP2101 raises a long-press event at the threshold set
+    //        in its config (register 0x27 bits[3:2]=0b00) and the line below POLLS
+    //        it — so it only works while something is calling M5.update(). Hung
+    //        firmware never reaches it. 1s is deliberate: it stops an accidental
+    //        power-off on the demo body, and a tap does not trigger power.
+    //        wasHold() = long press (>=1s, fired while held);
+    //        wasClicked() = short tap (<1s, on release).
+    //
+    //   ~6s  HARDWARE. Keep holding and the PMIC cuts power on its own, with no
+    //        firmware involvement whatsoever. This is the ONLY way to power her
+    //        down when she is wedged or the screen is dead. Unplug USB as well,
+    //        or the rails stay up and the hold appears to do nothing.
+    //
+    // Verified 2026-08-01: a brownout latch left her dark and unresponsive, and it
+    // survived a cable swap and a battery test. Only the 6s hardware hold cleared
+    // it. The previous wording here called 1000ms "the AXP2101 hardware floor",
+    // which reads as though no longer hold exists — that cost an entire evening.
+    if (M5.BtnPWR.wasHold()) requestPowerOff();
 
     wifiSupervisorTick();
     _flushVadTurn();   // off the voice path: send the last capture's VAD outcome, if any
@@ -1392,15 +2001,27 @@ void loop() {
     // (frown → smile + brighten, see Ph3b3Face::render). Never while an app/overlay/
     // keyboard/camera owns the screen, nor during recording/speaking. Guardrail:
     // petting can't trigger PTT/karaoke.
-    if (pet > 0 && faceLive &&
-        (face.getState() == Ph3b3Face::IDLE || face.getState() == Ph3b3Face::FOCUSED ||
-         face.getState() == Ph3b3Face::ERROR)) {
-        face.petTouch();
-        // Soft purr — ONLY when the mic is off (talkApp PH_IDLE) so it can't grab the
-        // shared I2S bus from an active mic, and never over TTS (purr() guards that).
-        // Cooldown so sustained petting purrs every few seconds, not every frame.
+    if (pet > 0) {
+        // The FACE reaction still needs a live face — petTouch() animates something
+        // that isn't being rendered otherwise, and would surface as a stale smile
+        // on the way back to Talk.
+        if (faceLive &&
+            (face.getState() == Ph3b3Face::IDLE || face.getState() == Ph3b3Face::FOCUSED ||
+             face.getState() == Ph3b3Face::ERROR)) {
+            face.petTouch();
+        }
+        // The SOUND is no longer tied to the face being visible. Petting her inside
+        // Karaoke, D&D, Settings or Ghost Hunting used to do nothing audible, which
+        // read as "the pet function is broken" — the LED lit, but nothing answered.
+        //
+        // Still gated on: the active app not asking for quiet (a pet noise during an
+        // EVP capture would be recorded AS evidence, and starting the speaker would
+        // steal the mic's shared I2S bus), the mic being idle, and purr()'s own guard
+        // against stomping TTS or playback. Cooldown so sustained petting answers
+        // every few seconds rather than every frame.
+        bool quiet = appMgr.active() && appMgr.active()->wantsQuiet();
         static uint32_t sLastPurrMs = 0;
-        if (talkApp.micIdle() && millis() - sLastPurrMs > 3500) {
+        if (!quiet && talkApp.micIdle() && millis() - sLastPurrMs > 3500) {
             talkApp.purr();
             sLastPurrMs = millis();
         }

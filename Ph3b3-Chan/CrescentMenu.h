@@ -54,13 +54,18 @@ public:
             Serial.printf("[CM] UP   onTab=%d dragging=%d open=%d\n", (int)_onTab, (int)_dragging, (int)_open);
             if (_onTab) {
                 if (!_dragging) {
-                    if (_open) {
-                        _open = false;
-                        Serial.println("[CM] → closed menu");
-                    } else {
-                        g_crescentTapped = true;
-                        Serial.println("[CM] → g_crescentTapped=true");
-                    }
+                    // A TAP on the moon opens/closes the drawer. It used to set
+                    // g_crescentTapped instead, which TalkApp read as "start a
+                    // voice turn" — so the only way into the menu was a swipe
+                    // nobody could see was available, and the visible control did
+                    // something else entirely. The README already described a tap
+                    // as opening it; the code just never did.
+                    //
+                    // Nothing is lost from the voice path: TalkApp still starts a
+                    // turn on a tap anywhere OUTSIDE this 60x60 corner, which is
+                    // the whole of her face.
+                    _open = !_open;
+                    Serial.printf("[CM] → tap toggled menu open=%d\n", (int)_open);
                 } else {
                     _open = (_progress >= SWIPE_THRESH);
                     Serial.printf("[CM] → swipe commit open=%d\n", (int)_open);
@@ -132,8 +137,10 @@ private:
     // Left edge of panel in display coords
     int _panX() const { return (int)(-OVL_W + OVL_W * _progress); }
 
+    // Tiles list the VISIBLE apps only, so a mode switched off in Settings has
+    // no tile and therefore no way to be entered by accident.
     void _handlePanelTap(int tx, int ty) {
-        int n    = appMgr.count();
+        int n    = appMgr.visibleCount();
         int ovlH = OVL_PAD * 2 + n * TILE_H;
         int px   = _panX();  // ≈0 when panel is fully open
 
@@ -141,7 +148,8 @@ private:
             for (int i = 0; i < n; i++) {
                 int tileY = OVL_PAD + i * TILE_H;
                 if (ty >= tileY && ty < tileY + TILE_H) {
-                    appMgr.switchTo(i);
+                    int idx = appMgr.visibleIndex(i);
+                    if (idx >= 0) appMgr.switchTo(idx);
                     _open = false;
                     return;
                 }
@@ -153,7 +161,7 @@ private:
 
     void _drawPanel() {
         auto& d  = M5StackChan.Display();
-        int n    = appMgr.count();
+        int n    = appMgr.visibleCount();
         int ovlH = OVL_PAD * 2 + n * TILE_H;
         int px   = _panX();
 
@@ -162,7 +170,8 @@ private:
 
         for (int i = 0; i < n; i++) {
             int tileY = OVL_PAD + i * TILE_H;
-            bool sel  = (i == appMgr.activeIndex());
+            int idx   = appMgr.visibleIndex(i);
+            bool sel  = (idx == appMgr.activeIndex());
             if (sel) {
                 d.fillRoundRect(px + OVL_PAD, tileY + 4, OVL_W - OVL_PAD * 2, TILE_H - 8,
                                 6, _col(22, 10, 55));
@@ -172,7 +181,7 @@ private:
             d.setTextDatum(middle_center);
             d.setTextSize(sel ? 2 : 1);
             d.setTextColor(sel ? _col(210, 170, 255) : _col(110, 95, 145), _col(10, 7, 25));
-            const char* nm = appMgr.app(i) ? appMgr.app(i)->name() : "";
+            const char* nm = appMgr.app(idx) ? appMgr.app(idx)->name() : "";
             d.drawString(nm, px + OVL_W / 2, tileY + TILE_H / 2);
         }
     }

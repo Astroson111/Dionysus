@@ -1,13 +1,18 @@
 #pragma once
 #include <M5Unified.h>
 #include <M5StackChan.h>
+#include "PowerOff.h"   // the .ino includes this header first, so pull it in directly
 
 // ── On-screen touch keyboard (blocking) ───────────────────────────────────────
 // Draws a QWERTY over the whole screen and returns the typed string when the user
 // taps "done", or "" if they tap "cancel". Used for device-native WiFi setup so no
 // phone/captive-portal is needed. Blocks (its own touch loop) like _runPortal();
 // M5StackChan.update() keeps touch/servos alive. mask=true shows '*' for passwords.
-inline String tkPrompt(const char* title, bool mask) {
+//
+// `prefill` seeds the field for EDITING an existing value — retyping a whole IP
+// on a touch QWERTY to change one octet is its own small cruelty. Defaulted, so
+// every existing caller is unaffected.
+inline String tkPrompt(const char* title, bool mask, const String& prefill = String()) {
     auto& d = M5StackChan.Display();
 
     auto col = [&](uint8_t r, uint8_t g, uint8_t b) -> uint16_t {
@@ -25,7 +30,7 @@ inline String tkPrompt(const char* title, bool mask) {
     const int  ROWLEN[4] = {10, 10, 9, 7};
     const int  KW = 30, KH = 34, KB_Y = 52;
 
-    String   text      = "";
+    String   text      = prefill;
     bool     shift     = false;
     int      page      = 0;      // 0 = letters, 1 = symbols
     uint32_t lastKeyMs = 0;      // password reveal: when the latest char was typed
@@ -108,7 +113,7 @@ inline String tkPrompt(const char* title, bool mask) {
     render();
     {
         int16_t hx = 0, hy = 0;
-        while (d.getTouch(&hx, &hy)) { M5StackChan.update(); delay(8); }
+        while (d.getTouch(&hx, &hy)) { M5StackChan.update(); powerCheck(); delay(8); }
         delay(80);   // debounce the release
     }
 

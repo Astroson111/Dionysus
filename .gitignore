@@ -18,3 +18,13 @@ build/
 *.m4a
 *.ogg
 *.aac
+
+# Per-device build trees. arduino-cli overwrites build/ regardless of
+# --output-dir, so flash.sh builds to and flashes from build-<device>/ only,
+# and removes the stale build/ tree rather than leaving a neutrally-named
+# binary where a hand-typed flash could pick up the wrong device's identity.
+build-*/
+
+# Your units and their MACs — local only. A MAC identifies a device you own.
+# Copy units.example.conf -> units.conf and fill it in.
+units.conf

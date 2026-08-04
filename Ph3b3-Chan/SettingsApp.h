@@ -2,6 +2,7 @@
 #include "AppBase.h"
 #include "AppManager.h"
 #include "SettingsStore.h"
+#include "BackButton.h"
 #include <M5Unified.h>
 #include <M5StackChan.h>
 
@@ -55,7 +56,11 @@ public:
                 appMgr.switchTo(0);                          // back to her face (Talk)
                 return;
             }
-            if (abs(dx) < 14 && abs(dy) < 14) _onTap(_downX, _downY);  // tap → cycle/act
+            if (abs(dx) < 14 && abs(dy) < 14) {
+                // Checked before the rows so it can never be shadowed by one.
+                if (bbHits(_downX, _downY)) { appMgr.switchTo(0); return; }
+                _onTap(_downX, _downY);                              // tap → cycle/act
+            }
         }
     }
 
@@ -76,11 +81,14 @@ private:
     uint32_t _lastNetPoll   = 0;
     String   _netSsid;              // SSID shown on the WiFi row ("" = not connected)
 
-    static const int TITLE_Y = 14;   // "Settings"
-    static const int HINT_Y  = 34;   // swipe hint
-    static const int ROW_Y0  = 52;
-    static const int ROW_H   = 34;
-    static const int N_ROWS  = 5;    // 0 WiFi, 1 Mic, 2 Volume, 3 LED, 4 Color
+    static const int TITLE_Y = 10;   // "Settings"
+    static const int HINT_Y  = 28;   // swipe hint
+    // Nine rows at 22 px start at 40 and end at 238 — inside the 240 px panel by
+    // 2 px. Adding a row means shrinking ROW_H again, never extending down;
+    // anything past 240 is simply off the bottom of the screen and unreachable.
+    static const int ROW_Y0  = 40;
+    static const int ROW_H   = 22;
+    static const int N_ROWS  = 9;    // WiFi, Server, Mic, Volume, LED, Color, Pet Color, Pet Sound, Ghost
     static const int SWIPE_EXIT = 70;
 
     // BGR-correct color565 (named _col; picolibc defines _C as a macro).
@@ -105,6 +113,16 @@ private:
         const uint8_t* c = SET_LEDC_RGB[gLedColorIdx]; float b = gLedBrightness;
         _ringPreview((uint8_t)(c[0] * b), (uint8_t)(c[1] * b), (uint8_t)(c[2] * b));
     }
+    // Preview the pet ring in its own colour, so the row is judged by the light it
+    // makes rather than by the word next to it.
+    void _petPreview() {
+        const uint8_t* c = SET_LEDC_RGB[gPetColorIdx];
+        float b = gLedBrightness > 0.6f ? gLedBrightness : 0.6f;
+        _ringPreview((uint8_t)(c[0] * b), (uint8_t)(c[1] * b), (uint8_t)(c[2] * b));
+    }
+    // Play the sound you just picked. Off stays silent, which is its own preview.
+    void _petSoundPreview() { petSoundPreview(); }
+
     void _colorPreview() {
         const uint8_t* c = SET_LEDC_RGB[gLedColorIdx];
         float b = gLedBrightness > 0.6f ? gLedBrightness : 0.6f;
@@ -117,10 +135,14 @@ private:
         if (row < 0 || row >= N_ROWS) return;
         switch (row) {
             case 0: launchWifiSlots();                       break;  // saved-network slot list (keyboard per slot; portal on its footer)
-            case 1: settingsSetMic((gMicIdx + 1) % 3);        break;
-            case 2: settingsSetVol((gVolIdx + 1) % 3);        break;
-            case 3: settingsSetLed((gLedIdx + 1) % 3); _brightnessPreview(); break;
-            case 4: settingsSetLedColor((gLedColorIdx + 1) % SET_LEDC_N); _colorPreview(); break;
+            case 1: launchServerEdit();                      break;  // Ph3b3 host/port — DHCP moves, so fix it here
+            case 2: settingsSetMic((gMicIdx + 1) % 3);        break;
+            case 3: settingsSetVol((gVolIdx + 1) % 3);        break;
+            case 4: settingsSetLed((gLedIdx + 1) % 3); _brightnessPreview(); break;
+            case 5: settingsSetLedColor((gLedColorIdx + 1) % SET_LEDC_N); _colorPreview(); break;
+            case 6: settingsSetPetColor((gPetColorIdx + 1) % SET_LEDC_N); _petPreview(); break;
+            case 7: settingsSetPetSound((gPetSoundIdx + 1) % SET_PETSND_N); _petSoundPreview(); break;
+            case 8: settingsSetGhost(!gGhostEnabled);         break;  // gates the whole Ghost Hunting mode
         }
         _dirty = true;   // value changed → redraw the panel
     }
@@ -140,7 +162,7 @@ private:
 
     void _drawPanel() {
         auto& d = M5StackChan.Display();
-        int   w = d.width(), h = d.height();
+        int   w = d.width();
         d.fillScreen(_col(10, 7, 25));
 
         // crescent tab (top-left) — redraw since the face push is skipped for this app
@@ -152,17 +174,27 @@ private:
         d.drawString("Settings", w / 2, TITLE_Y);
         d.setTextSize(1);
         d.setTextColor(_col(120, 110, 160), _col(10, 7, 25));
-        d.drawString("< swipe left to exit", w / 2, HINT_Y);
+        d.drawString("< swipe, or tap back", w / 2, HINT_Y);
+        bbDraw();
 
         // Right-hand value is the live network, capped so a long SSID can't run
         // under the label. "not connected" is a state worth seeing at a glance.
         String net = _netSsid.length()
                    ? (_netSsid.length() > 16 ? _netSsid.substring(0, 14) + ".." : _netSsid)
                    : String("not connected");
+        // Host can be long (a MagicDNS name); show the tail, since the octet that
+        // changed is at the end and that is what you came here to check.
+        String tgt = gSrvHost + ":" + String(gSrvPort);
+        if (tgt.length() > 21) tgt = ".." + tgt.substring(tgt.length() - 19);
+
         _drawRow(0, "WiFi",       net,                       true);
-        _drawRow(1, "Microphone", SET_MIC_NAMES[gMicIdx],    false);
-        _drawRow(2, "Volume",     SET_VOL_NAMES[gVolIdx],    false);
-        _drawRow(3, "LED",        SET_LED_NAMES[gLedIdx],    false);
-        _drawRow(4, "Color",      SET_LEDC_NAMES[gLedColorIdx], false);
+        _drawRow(1, "Server",     tgt,                       true);
+        _drawRow(2, "Microphone", SET_MIC_NAMES[gMicIdx],    false);
+        _drawRow(3, "Volume",     SET_VOL_NAMES[gVolIdx],    false);
+        _drawRow(4, "LED",        SET_LED_NAMES[gLedIdx],    false);
+        _drawRow(5, "Color",      SET_LEDC_NAMES[gLedColorIdx], false);
+        _drawRow(6, "Pet Color",  SET_LEDC_NAMES[gPetColorIdx], false);
+        _drawRow(7, "Pet Sound",  SET_PETSND_NAMES[gPetSoundIdx], false);
+        _drawRow(8, "Ghost Hunt", gGhostEnabled ? "On" : "Off", true);
     }
 };
