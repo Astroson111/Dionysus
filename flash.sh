@@ -55,6 +55,33 @@ confirm() {
     [[ "$reply" =~ ^[Yy] ]]
 }
 
+# ── Board plumbing ────────────────────────────────────────────────────────────
+# The ESP32-S3's USB is provided by the chip itself, so any reset re-enumerates
+# it and the old /dev/ttyACM* node goes stale — a port that worked a minute ago
+# can be a dead file handle now. Both of these are therefore called again right
+# before the write rather than trusted from earlier in the run.
+
+resolve_port() {  # echoes a port, or dies
+    if [ -n "$PORT" ] && [ -e "$PORT" ]; then echo "$PORT"; return; fi
+    local found
+    mapfile -t found < <(ls /dev/ttyACM* 2>/dev/null || true)
+    case "${#found[@]}" in
+        0) die "No /dev/ttyACM* found. Plug her in, or pass --port." ;;
+        1) echo "${found[0]}" ;;
+        *) die "More than one serial device present: ${found[*]}
+   Iris is an ESP32-S3 too and looks identical here. Pass --port explicitly." ;;
+    esac
+}
+
+# --after no-reset matters: without it, reading the MAC leaves her in the ROM
+# bootloader, and she reboots out of it partway through a 90-second build. The
+# port then re-enumerates and the write fails on a node that no longer exists.
+# That is not hypothetical — it is exactly how this failed the first time.
+read_board_mac() {  # read_board_mac <port>
+    "$ESPTOOL" --port "$1" --no-stub --after no-reset read-mac 2>/dev/null \
+        | grep -oiE '([0-9a-f]{2}:){5}[0-9a-f]{2}' | head -1 | tr 'A-Z' 'a-z'
+}
+
 usage() {
     cat <<'EOF'
 Build and flash Ph3b3-Chan.
@@ -207,22 +234,12 @@ if [ "$BUILD_ONLY" = 1 ]; then
 else
 step "Board"
 
-if [ -z "$PORT" ]; then
-    mapfile -t PORTS < <(ls /dev/ttyACM* 2>/dev/null || true)
-    case "${#PORTS[@]}" in
-        0) die "No /dev/ttyACM* found. Plug her in, or pass --port." ;;
-        1) PORT="${PORTS[0]}" ;;
-        *) die "More than one serial device present: ${PORTS[*]}
-   Iris is an ESP32-S3 too and looks identical here. Pass --port explicitly." ;;
-    esac
-fi
+PORT="$(resolve_port)"
 ok "port: $PORT"
 
-READ_MAC="$("$ESPTOOL" --port "$PORT" --no-stub read-mac 2>/dev/null \
-            | grep -oiE '([0-9a-f]{2}:){5}[0-9a-f]{2}' | head -1 || true)"
+READ_MAC="$(read_board_mac "$PORT")"
 [ -n "$READ_MAC" ] || die "Couldn't read a MAC from $PORT.
    Check the cable (a charge-only cable enumerates nothing) and that she is on."
-READ_MAC="$(echo "$READ_MAC" | tr 'A-Z' 'a-z')"
 
 if [ -n "$DEV_MAC" ]; then
     if [ "$READ_MAC" = "$(echo "$DEV_MAC" | tr 'A-Z' 'a-z')" ]; then
@@ -303,6 +320,22 @@ step "Flashing $DEV_LABEL"
 
 BOOT_APP0="$(ls -1 "$HOME"/.arduino15/packages/m5stack/hardware/esp32/*/tools/partitions/boot_app0.bin 2>/dev/null | tail -1 || true)"
 [ -f "$BOOT_APP0" ] || die "boot_app0.bin not found under ~/.arduino15 — is the m5stack:esp32 core installed?"
+
+# Re-acquire the board. The check in step 4 was before a compile, and she can
+# re-enumerate onto a new device node in that time — or be a different board
+# entirely by now. Two seconds here against writing an identity to the wrong
+# robot, or onto a stale handle.
+PORT="$(resolve_port)"
+NOW_MAC="$(read_board_mac "$PORT")"
+[ -n "$NOW_MAC" ] || die "Lost contact with the board on $PORT before writing.
+   She may have rebooted out of the bootloader. Unplug, plug back in, re-run."
+if [ "$NOW_MAC" != "$READ_MAC" ]; then
+    die "THE BOARD CHANGED between the check and the write.
+   Then : $READ_MAC
+   Now  : $NOW_MAC
+   Nothing written."
+fi
+ok "re-confirmed $NOW_MAC on $PORT"
 
 echo "  ${B}$DEV_LABEL${N} ($READ_MAC) on $PORT"
 confirm "Write it?" || { echo "  Stopped. Nothing written."; exit 1; }
